@@ -4,6 +4,22 @@ const router: IRouter = Router();
 
 const BASE_URL = process.env["AI_INTEGRATIONS_OPENAI_BASE_URL"];
 const API_KEY = process.env["AI_INTEGRATIONS_OPENAI_API_KEY"];
+const ALLOWED_ORIGIN_ENV = process.env["SPEAKIT_ALLOWED_ORIGIN"];
+const REPLIT_DEV_DOMAIN = process.env["REPLIT_DEV_DOMAIN"];
+const REPLIT_DEPLOY_DOMAIN = process.env["REPLIT_DEPLOYMENT_DOMAIN"];
+const IS_DEV = process.env["NODE_ENV"] !== "production";
+
+// Build the *exact* origin allowlist. No wildcards. The endpoint is disabled
+// (returns 503) unless at least one allowed origin is configured.
+const ALLOWED_ORIGINS = new Set<string>();
+if (ALLOWED_ORIGIN_ENV) ALLOWED_ORIGINS.add(ALLOWED_ORIGIN_ENV);
+if (REPLIT_DEV_DOMAIN) ALLOWED_ORIGINS.add(`https://${REPLIT_DEV_DOMAIN}`);
+if (REPLIT_DEPLOY_DOMAIN) ALLOWED_ORIGINS.add(`https://${REPLIT_DEPLOY_DOMAIN}`);
+if (IS_DEV) {
+  ALLOWED_ORIGINS.add("http://localhost:5173");
+  ALLOWED_ORIGINS.add("http://localhost:8080");
+}
+const PROXY_ENABLED = !!BASE_URL && !!API_KEY && ALLOWED_ORIGINS.size > 0;
 
 interface ChatMessage {
   role: "user" | "assistant";
@@ -11,7 +27,7 @@ interface ChatMessage {
 }
 
 const RATE_WINDOW_MS = 60_000;
-const RATE_MAX_REQUESTS = 20;
+const RATE_MAX_REQUESTS = 10;
 const MAX_HISTORY_MESSAGES = 20;
 const ipHits = new Map<string, number[]>();
 
@@ -34,38 +50,50 @@ function rateLimit(ip: string): boolean {
   return true;
 }
 
-function isAllowedOrigin(req: { get: (h: string) => string | undefined }): boolean {
-  // Allow same-origin (no Origin header on same-origin POSTs from some clients)
-  // or an explicit allowlist. The Replit dev/prod domain plus localhost cover
-  // the only legitimate callers of the SpeakIt frontend.
+function isAllowedOrigin(req: {
+  get: (h: string) => string | undefined;
+}): boolean {
   const origin = req.get("origin");
-  if (!origin) return true;
-  try {
-    const u = new URL(origin);
-    const host = u.hostname.toLowerCase();
-    if (host === "localhost" || host === "127.0.0.1") return true;
-    if (host.endsWith(".replit.dev")) return true;
-    if (host.endsWith(".replit.app")) return true;
-    if (host.endsWith(".repl.co")) return true;
-    const extra = process.env["SPEAKIT_ALLOWED_ORIGIN"];
-    if (extra && origin === extra) return true;
-    return false;
-  } catch {
-    return false;
+  // Same-origin browser POSTs may omit Origin; require Referer in that case.
+  if (!origin) {
+    const referer = req.get("referer");
+    if (!referer) return false;
+    try {
+      const u = new URL(referer);
+      return ALLOWED_ORIGINS.has(`${u.protocol}//${u.host}`);
+    } catch {
+      return false;
+    }
   }
+  return ALLOWED_ORIGINS.has(origin);
 }
 
+// Lightweight status endpoint so the frontend can hide the Voice Assistant
+// when the proxy is disabled or this caller is not authorized.
+router.get("/openai/status", (req, res) => {
+  res.json({
+    enabled: PROXY_ENABLED && isAllowedOrigin(req),
+  });
+});
+
 router.post("/openai/chat", async (req, res) => {
-  if (!BASE_URL || !API_KEY) {
+  if (!PROXY_ENABLED) {
     return res
       .status(503)
-      .json({ error: "AI integration not configured on server" });
+      .json({ error: "AI proxy is disabled on this server" });
   }
 
   if (!isAllowedOrigin(req)) {
+    return res.status(403).json({ error: "Origin not allowed" });
+  }
+
+  // Custom-header CSRF gate: simple cross-origin browser requests cannot send
+  // arbitrary headers without a CORS preflight, and our preflight is rejected
+  // for unauthorized origins by the express-cors middleware.
+  if (req.get("x-speakit-client") !== "1") {
     return res
       .status(403)
-      .json({ error: "Origin not allowed" });
+      .json({ error: "Missing required client header" });
   }
 
   const ip = req.ip || req.socket.remoteAddress || "unknown";

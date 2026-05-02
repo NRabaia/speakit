@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Bot, Loader2, Send, Sparkles, User } from "lucide-react";
@@ -12,17 +12,32 @@ interface Message {
   content: string;
 }
 
-const CHAT_ENDPOINT = `${import.meta.env.BASE_URL}api/openai/chat`.replace(
-  /\/+/g,
-  "/",
-);
+const API_BASE = `${import.meta.env.BASE_URL}api`.replace(/\/+/g, "/");
+const CHAT_ENDPOINT = `${API_BASE}/openai/chat`;
+const STATUS_ENDPOINT = `${API_BASE}/openai/status`;
 
 export function VoiceAssistant({ onSpeak }: Props) {
+  const [enabled, setEnabled] = useState<boolean | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch(STATUS_ENDPOINT)
+      .then((r) => (r.ok ? r.json() : { enabled: false }))
+      .then((d: { enabled?: boolean }) => {
+        if (!cancelled) setEnabled(!!d.enabled);
+      })
+      .catch(() => {
+        if (!cancelled) setEnabled(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const send = useCallback(
     async (raw?: string) => {
@@ -36,7 +51,10 @@ export function VoiceAssistant({ onSpeak }: Props) {
       try {
         const res = await fetch(CHAT_ENDPOINT, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "X-Speakit-Client": "1",
+          },
           body: JSON.stringify({ messages: next }),
         });
         const data = await res.json();
@@ -68,6 +86,9 @@ export function VoiceAssistant({ onSpeak }: Props) {
       void send();
     }
   };
+
+  if (enabled === null) return null;
+  if (enabled === false) return null;
 
   return (
     <div
