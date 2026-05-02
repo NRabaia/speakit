@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useSpeech } from "@/hooks/useSpeech";
 import { useRecognition } from "@/hooks/useRecognition";
+import { useHistory } from "@/hooks/useHistory";
+import { HistoryPanel } from "@/components/HistoryPanel";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
@@ -118,6 +120,7 @@ export default function Home() {
   } = useSpeech();
 
   const { theme, setTheme } = useTheme();
+  const { history, addToHistory, clearHistory, removeItem } = useHistory();
   const [origin, setOrigin] = useState("");
 
   // STT state
@@ -175,6 +178,21 @@ export default function Home() {
     }
   }, [voices, setRate, setPitch, setVoice]);
 
+  const handleSpeak = useCallback(() => {
+    addToHistory(text);
+    speak();
+  }, [addToHistory, speak, text]);
+
+  const handleSelectHistory = useCallback(
+    (selected: string) => {
+      confirmedTextRef.current = selected;
+      setText(selected);
+      setInterimText("");
+    },
+    [setText],
+  );
+
+  // Keep confirmedTextRef in sync with manual edits
   const handleTextChange = useCallback(
     (e: React.ChangeEvent<HTMLTextAreaElement>) => {
       confirmedTextRef.current = e.target.value;
@@ -524,7 +542,7 @@ export default function Home() {
                 <Pause className="w-8 h-8 fill-current" />
               </Button>
             ) : (
-              <Button size="lg" onClick={isPaused ? resume : speak}
+              <Button size="lg" onClick={isPaused ? resume : handleSpeak}
                 disabled={!text.trim()}
                 className={`h-16 w-16 rounded-full shadow-lg transition-all ${
                   text.trim() ? "shadow-primary/20 hover:scale-105" : "opacity-50"
@@ -768,6 +786,14 @@ export default function Home() {
             </Tabs>
           </CollapsibleContent>
         </Collapsible>
+
+        {/* History Panel */}
+        <HistoryPanel
+          history={history}
+          onSelect={handleSelectHistory}
+          onRemove={removeItem}
+          onClear={clearHistory}
+        />
 
       </div>
     </div>
