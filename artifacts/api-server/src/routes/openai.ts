@@ -34,11 +34,38 @@ function rateLimit(ip: string): boolean {
   return true;
 }
 
+function isAllowedOrigin(req: { get: (h: string) => string | undefined }): boolean {
+  // Allow same-origin (no Origin header on same-origin POSTs from some clients)
+  // or an explicit allowlist. The Replit dev/prod domain plus localhost cover
+  // the only legitimate callers of the SpeakIt frontend.
+  const origin = req.get("origin");
+  if (!origin) return true;
+  try {
+    const u = new URL(origin);
+    const host = u.hostname.toLowerCase();
+    if (host === "localhost" || host === "127.0.0.1") return true;
+    if (host.endsWith(".replit.dev")) return true;
+    if (host.endsWith(".replit.app")) return true;
+    if (host.endsWith(".repl.co")) return true;
+    const extra = process.env["SPEAKIT_ALLOWED_ORIGIN"];
+    if (extra && origin === extra) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 router.post("/openai/chat", async (req, res) => {
   if (!BASE_URL || !API_KEY) {
     return res
       .status(503)
       .json({ error: "AI integration not configured on server" });
+  }
+
+  if (!isAllowedOrigin(req)) {
+    return res
+      .status(403)
+      .json({ error: "Origin not allowed" });
   }
 
   const ip = req.ip || req.socket.remoteAddress || "unknown";

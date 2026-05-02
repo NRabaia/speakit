@@ -8,15 +8,47 @@ interface UseRecognitionOptions {
   language?: string;
 }
 
-export function useRecognition({ onTranscript, onFinalTranscript, language = "en-US" }: UseRecognitionOptions) {
-  const [status, setStatus] = useState<RecognitionStatus>(() => {
-    const SR =
-      (window as any).SpeechRecognition ||
-      (window as any).webkitSpeechRecognition;
-    return SR ? "idle" : "unsupported";
-  });
+// Minimal local typings for the Web Speech API (not in lib.dom by default).
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  0: { transcript: string };
+}
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+interface SpeechRecognitionErrorEventLike {
+  error: string;
+}
+interface SpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onstart: (() => void) | null;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+interface SpeechRecognitionConstructorLike {
+  new (): SpeechRecognitionLike;
+}
 
-  const recognitionRef = useRef<any>(null);
+function getSpeechRecognitionCtor(): SpeechRecognitionConstructorLike | null {
+  const w = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionConstructorLike;
+    webkitSpeechRecognition?: SpeechRecognitionConstructorLike;
+  };
+  return w.SpeechRecognition || w.webkitSpeechRecognition || null;
+}
+
+export function useRecognition({ onTranscript, onFinalTranscript, language = "en-US" }: UseRecognitionOptions) {
+  const [status, setStatus] = useState<RecognitionStatus>(() =>
+    getSpeechRecognitionCtor() ? "idle" : "unsupported",
+  );
+
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const interimRef = useRef("");
 
   const onTranscriptRef = useRef(onTranscript);
@@ -32,9 +64,7 @@ export function useRecognition({ onTranscript, onFinalTranscript, language = "en
   }, [language]);
 
   const start = useCallback(() => {
-    const SR =
-      (window as any).SpeechRecognition ||
-      (window as any).webkitSpeechRecognition;
+    const SR = getSpeechRecognitionCtor();
     if (!SR) return;
 
     const recognition = new SR();
@@ -44,12 +74,13 @@ export function useRecognition({ onTranscript, onFinalTranscript, language = "en
 
     recognition.onstart = () => setStatus("listening");
 
-    recognition.onresult = (event: any) => {
+    recognition.onresult = (event) => {
       let interim = "";
       let final = "";
       for (let i = event.resultIndex; i < event.results.length; i++) {
-        const transcript = event.results[i][0].transcript;
-        if (event.results[i].isFinal) {
+        const result = event.results[i];
+        const transcript = result[0].transcript;
+        if (result.isFinal) {
           final += transcript;
         } else {
           interim += transcript;
@@ -65,7 +96,7 @@ export function useRecognition({ onTranscript, onFinalTranscript, language = "en
       }
     };
 
-    recognition.onerror = (e: any) => {
+    recognition.onerror = (e) => {
       if (e.error !== "aborted") {
         setStatus("idle");
       }

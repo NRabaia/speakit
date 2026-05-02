@@ -1,6 +1,7 @@
 import { Router, type IRouter } from "express";
 import { promises as dns } from "node:dns";
 import net from "node:net";
+import { Agent, fetch as undiciFetch, type Dispatcher } from "undici";
 
 const router: IRouter = Router();
 
@@ -50,21 +51,50 @@ function isPrivateOrInvalidHost(host: string): boolean {
   return false;
 }
 
-async function resolvesToPrivate(hostname: string): Promise<boolean> {
+async function resolveSafeAddress(
+  hostname: string,
+): Promise<{ address: string; family: 4 | 6 } | { error: string }> {
+  // If the host already IS an IP literal, validate it directly without DNS.
+  if (net.isIPv4(hostname)) {
+    if (ipv4IsPrivate(hostname)) {
+      return { error: "Refusing to fetch private/internal address" };
+    }
+    return { address: hostname, family: 4 };
+  }
+  if (net.isIPv6(hostname)) {
+    if (ipv6IsPrivate(hostname)) {
+      return { error: "Refusing to fetch private/internal address" };
+    }
+    return { address: hostname, family: 6 };
+  }
   try {
     const records = await dns.lookup(hostname, { all: true, verbatim: true });
-    if (records.length === 0) return true;
-    for (const r of records) {
-      if (r.family === 4 && ipv4IsPrivate(r.address)) return true;
-      if (r.family === 6 && ipv6IsPrivate(r.address)) return true;
+    if (records.length === 0) {
+      return { error: "Hostname did not resolve" };
     }
-    return false;
+    for (const r of records) {
+      if (r.family === 4 && ipv4IsPrivate(r.address)) {
+        return { error: "Hostname resolves to a private/internal address" };
+      }
+      if (r.family === 6 && ipv6IsPrivate(r.address)) {
+        return { error: "Hostname resolves to a private/internal address" };
+      }
+    }
+    // Prefer IPv4 for maximum upstream compatibility.
+    const v4 = records.find((r) => r.family === 4);
+    const chosen = v4 ?? records[0];
+    return { address: chosen.address, family: chosen.family as 4 | 6 };
   } catch {
-    return true;
+    return { error: "DNS lookup failed" };
   }
 }
 
-async function validateUrl(rawUrl: string): Promise<URL | { error: string }> {
+async function validateUrl(
+  rawUrl: string,
+): Promise<
+  | { url: URL; address: string; family: 4 | 6 }
+  | { error: string }
+> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -77,10 +107,42 @@ async function validateUrl(rawUrl: string): Promise<URL | { error: string }> {
   if (isPrivateOrInvalidHost(parsed.hostname)) {
     return { error: "Refusing to fetch private/internal address" };
   }
-  if (await resolvesToPrivate(parsed.hostname)) {
-    return { error: "Hostname resolves to a private/internal address" };
-  }
-  return parsed;
+  const resolved = await resolveSafeAddress(parsed.hostname);
+  if ("error" in resolved) return resolved;
+  return { url: parsed, address: resolved.address, family: resolved.family };
+}
+
+// Build an undici dispatcher whose connect step is pinned to the IP we already
+// validated. This eliminates the DNS-rebinding window between validation and
+// fetch — fetch can no longer re-resolve to a private address.
+type LookupCallback = (
+  err: NodeJS.ErrnoException | null,
+  addressOrAll: string | { address: string; family: number }[],
+  family?: number,
+) => void;
+
+function pinnedDispatcher(address: string, family: 4 | 6): Dispatcher {
+  // undici calls lookup with Node's dns.lookup signature; we synchronously
+  // return the pre-validated address so no fresh DNS resolution can occur.
+  const lookup = (
+    _hostname: string,
+    options: { all?: boolean } | LookupCallback,
+    maybeCb?: LookupCallback,
+  ): void => {
+    const cb: LookupCallback =
+      typeof options === "function" ? options : (maybeCb as LookupCallback);
+    const all = typeof options === "object" && options.all === true;
+    if (all) {
+      cb(null, [{ address, family }]);
+    } else {
+      cb(null, address, family);
+    }
+  };
+  // Agent's `connect.lookup` has a complex Node type that's awkward to satisfy
+  // exactly; a single localized cast at the SDK boundary is appropriate.
+  return new Agent({
+    connect: { lookup } as unknown as Agent.Options["connect"],
+  });
 }
 
 function stripHtml(html: string): { title: string; text: string } {
@@ -108,9 +170,9 @@ router.post("/reader/fetch", async (req, res) => {
     return res.status(400).json({ error: "Missing 'url' string in body" });
   }
 
-  let current = await validateUrl(url);
-  if (!(current instanceof URL)) {
-    return res.status(400).json({ error: current.error });
+  let validated = await validateUrl(url);
+  if ("error" in validated) {
+    return res.status(400).json({ error: validated.error });
   }
 
   const controller = new AbortController();
@@ -120,7 +182,8 @@ router.post("/reader/fetch", async (req, res) => {
     let upstream: Response | null = null;
     let hops = 0;
     while (hops <= MAX_REDIRECTS) {
-      upstream = await fetch(current.toString(), {
+      const dispatcher = pinnedDispatcher(validated.address, validated.family);
+      upstream = (await undiciFetch(validated.url.toString(), {
         signal: controller.signal,
         redirect: "manual",
         headers: {
@@ -128,18 +191,19 @@ router.post("/reader/fetch", async (req, res) => {
           Accept:
             "text/html,text/plain,application/xhtml+xml;q=0.9,*/*;q=0.5",
         },
-      });
+        dispatcher,
+      })) as unknown as Response;
       if (upstream.status >= 300 && upstream.status < 400) {
         const loc = upstream.headers.get("location");
         if (!loc) break;
-        const next = new URL(loc, current);
-        const validated = await validateUrl(next.toString());
-        if (!(validated instanceof URL)) {
+        const next = new URL(loc, validated.url);
+        const revalidated = await validateUrl(next.toString());
+        if ("error" in revalidated) {
           return res.status(400).json({
-            error: `Redirect blocked: ${validated.error}`,
+            error: `Redirect blocked: ${revalidated.error}`,
           });
         }
-        current = validated;
+        validated = revalidated;
         hops += 1;
         continue;
       }
@@ -190,12 +254,12 @@ router.post("/reader/fetch", async (req, res) => {
 
     if (isHtml) {
       const { title, text } = stripHtml(raw);
-      return res.json({ title, text, sourceUrl: current.toString() });
+      return res.json({ title, text, sourceUrl: validated.url.toString() });
     }
     return res.json({
       title: "",
       text: raw.replace(/\s+/g, " ").trim(),
-      sourceUrl: current.toString(),
+      sourceUrl: validated.url.toString(),
     });
   } catch (err: unknown) {
     const e = err as { name?: string; message?: string };

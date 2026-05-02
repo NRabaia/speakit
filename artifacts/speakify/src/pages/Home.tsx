@@ -86,22 +86,47 @@ function CodeBlock({ children }: { children: string }) {
 // Try to extract speakable text from a webhook response.
 // Accepts: plain text, { text }, { response }, { message }, { content }, { reply },
 // or OpenAI/Anthropic-shaped { choices: [{message:{content}}] } / { content: [{text}] }
+function getStringField(obj: Record<string, unknown>, key: string): string | null {
+  const v = obj[key];
+  return typeof v === "string" ? v : null;
+}
+
 function extractSpeakableText(body: string): string | null {
   const trimmed = body.trim();
   if (!trimmed) return null;
-  // Try JSON first
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
     try {
-      const obj = JSON.parse(trimmed);
-      if (typeof obj === "string") return obj;
-      const direct = obj.text || obj.response || obj.message || obj.reply || obj.content || obj.output;
-      if (typeof direct === "string") return direct;
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === "string") return parsed;
+      if (!parsed || typeof parsed !== "object") return null;
+      const obj = parsed as Record<string, unknown>;
+      for (const key of ["text", "response", "message", "reply", "content", "output"] as const) {
+        const direct = getStringField(obj, key);
+        if (direct) return direct;
+      }
       // OpenAI-style chat completion
-      const openaiMsg = obj?.choices?.[0]?.message?.content;
-      if (typeof openaiMsg === "string") return openaiMsg;
+      const choices = obj["choices"];
+      if (Array.isArray(choices) && choices[0] && typeof choices[0] === "object") {
+        const msg = (choices[0] as Record<string, unknown>)["message"];
+        if (msg && typeof msg === "object") {
+          const c = (msg as Record<string, unknown>)["content"];
+          if (typeof c === "string") return c;
+        }
+      }
       // Anthropic-style content array
-      if (Array.isArray(obj.content)) {
-        const joined = obj.content.map((p: any) => (typeof p === "string" ? p : p?.text || "")).join(" ").trim();
+      const content = obj["content"];
+      if (Array.isArray(content)) {
+        const joined = content
+          .map((p) => {
+            if (typeof p === "string") return p;
+            if (p && typeof p === "object") {
+              const t = (p as Record<string, unknown>)["text"];
+              return typeof t === "string" ? t : "";
+            }
+            return "";
+          })
+          .join(" ")
+          .trim();
         if (joined) return joined;
       }
       return null;
@@ -275,9 +300,10 @@ export default function Home() {
             speakText(speakable);
           }
         }
-      } catch (e: any) {
+      } catch (e: unknown) {
         setWebhookStatus("err");
-        setWebhookErrMsg(e?.message || "Request failed (CORS?)");
+        const msg = e instanceof Error ? e.message : "Request failed (CORS?)";
+        setWebhookErrMsg(msg);
         setTimeout(() => setWebhookStatus("idle"), 4000);
       }
     },
