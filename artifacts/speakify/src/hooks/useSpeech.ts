@@ -9,6 +9,9 @@ export function useSpeech() {
   const [rate, setRateState] = useState(1);
   const [pitch, setPitchState] = useState(1);
   const [isSupported, setIsSupported] = useState(true);
+  // -1 means "no active highlight". Updated on every word-boundary event.
+  const [currentCharIndex, setCurrentCharIndex] = useState(-1);
+  const [spokenText, setSpokenText] = useState("");
 
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
 
@@ -41,6 +44,7 @@ export function useSpeech() {
     window.speechSynthesis.cancel();
     setIsPlaying(false);
     setIsPaused(false);
+    setCurrentCharIndex(-1);
   }, []);
 
   // Speak any text immediately, without modifying the main `text` state.
@@ -57,14 +61,26 @@ export function useSpeech() {
     utterance.onend = () => {
       setIsPlaying(false);
       setIsPaused(false);
+      setCurrentCharIndex(-1);
     };
     utterance.onerror = (e) => {
       if (e.error !== "canceled") {
         setIsPlaying(false);
         setIsPaused(false);
+        setCurrentCharIndex(-1);
+      }
+    };
+    // Word-boundary event fires per word in browsers that support it
+    // (Chrome, Edge, Safari). Firefox sometimes omits it — UI degrades
+    // gracefully because currentCharIndex stays at -1 (no highlight).
+    utterance.onboundary = (e) => {
+      if (!e.name || e.name === "word") {
+        setCurrentCharIndex(e.charIndex);
       }
     };
 
+    setSpokenText(textToSpeak);
+    setCurrentCharIndex(-1);
     utteranceRef.current = utterance;
     window.speechSynthesis.speak(utterance);
     setIsPlaying(true);
@@ -102,34 +118,9 @@ export function useSpeech() {
     window.speechSynthesis.onvoiceschanged = loadVoices;
 
     if (textParam && autoplayParam) {
-      setTimeout(() => {
-        const availableVoices = window.speechSynthesis.getVoices();
-        const voice =
-          selectedVoiceRef.current ||
-          availableVoices.find(v => v.lang.startsWith("en") && v.default) ||
-          availableVoices.find(v => v.lang.startsWith("en")) ||
-          availableVoices[0];
-
-        const utterance = new SpeechSynthesisUtterance(textParam);
-        if (voice) utterance.voice = voice;
-        utterance.rate = rateRef.current;
-        utterance.pitch = pitchRef.current;
-
-        utterance.onend = () => {
-          setIsPlaying(false);
-          setIsPaused(false);
-        };
-        utterance.onerror = (e) => {
-          if (e.error !== "canceled") {
-            setIsPlaying(false);
-            setIsPaused(false);
-          }
-        };
-
-        utteranceRef.current = utterance;
-        window.speechSynthesis.speak(utterance);
-        setIsPlaying(true);
-      }, 500);
+      // Defer so voices have a chance to load, then route through speakText
+      // for boundary-event highlighting parity with manual playback.
+      setTimeout(() => speakText(textParam), 500);
     }
 
     return () => {
@@ -192,5 +183,7 @@ export function useSpeech() {
     resume,
     stop,
     isSupported,
+    currentCharIndex,
+    spokenText,
   };
 }

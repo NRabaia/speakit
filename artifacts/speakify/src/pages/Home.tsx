@@ -3,6 +3,7 @@ import { useSpeech } from "@/hooks/useSpeech";
 import { useRecognition } from "@/hooks/useRecognition";
 import { useHistory } from "@/hooks/useHistory";
 import { HistoryPanel } from "@/components/HistoryPanel";
+import { ReadingHighlighter } from "@/components/ReadingHighlighter";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
@@ -117,6 +118,7 @@ export default function Home() {
     voices, selectedVoice, setVoice,
     rate, setRate, pitch, setPitch,
     speak, speakText, pause, resume, stop, isSupported,
+    currentCharIndex, spokenText,
   } = useSpeech();
 
   const { theme, setTheme } = useTheme();
@@ -126,6 +128,15 @@ export default function Home() {
   // STT state
   const confirmedTextRef = useRef(text);
   const [interimText, setInterimText] = useState("");
+
+  // Timestamped transcript segments captured from STT — used for SRT/VTT export.
+  // Each segment is one finalized recognition chunk with start/end ms relative
+  // to the dictation session start. Empty until the user dictates.
+  const [transcriptSegments, setTranscriptSegments] = useState<
+    Array<{ text: string; startMs: number; endMs: number }>
+  >([]);
+  const sessionStartMsRef = useRef<number | null>(null);
+  const lastSegmentEndMsRef = useRef<number>(0);
 
   // Persisted integration settings (initialized from localStorage)
   const [autoCopy, setAutoCopy] = useState(stored.autoCopy ?? false);
@@ -276,6 +287,19 @@ export default function Home() {
     (chunk: string) => {
       const fullText = confirmedTextRef.current;
 
+      // Record timestamped segment for subtitle export.
+      // Session start is set when dictation begins (see toggleMic effect).
+      if (sessionStartMsRef.current != null) {
+        const now = performance.now();
+        const startMs = lastSegmentEndMsRef.current;
+        const endMs = Math.max(startMs + 100, now - sessionStartMsRef.current);
+        lastSegmentEndMsRef.current = endMs;
+        setTranscriptSegments((prev) => [
+          ...prev,
+          { text: chunk.trim(), startMs, endMs },
+        ]);
+      }
+
       if (autoCopy) {
         navigator.clipboard.writeText(fullText).catch(() =>
           showToast("err", "Auto-copy failed — clipboard access denied"),
@@ -326,6 +350,14 @@ export default function Home() {
   const isListening = recStatus === "listening";
   const micUnsupported = recStatus === "unsupported";
 
+  // Start the subtitle-timing session when dictation begins; freeze on stop.
+  useEffect(() => {
+    if (isListening && sessionStartMsRef.current == null) {
+      sessionStartMsRef.current = performance.now();
+      lastSegmentEndMsRef.current = 0;
+    }
+  }, [isListening]);
+
   // ?autorecord=true
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -348,7 +380,58 @@ export default function Home() {
     confirmedTextRef.current = "";
     setText("");
     setInterimText("");
+    setTranscriptSegments([]);
+    sessionStartMsRef.current = null;
+    lastSegmentEndMsRef.current = 0;
   };
+
+  // Format ms → "HH:MM:SS,mmm" for SRT or "HH:MM:SS.mmm" for VTT
+  const formatTimestamp = (ms: number, sep: "," | ".") => {
+    const totalSec = Math.floor(ms / 1000);
+    const hh = String(Math.floor(totalSec / 3600)).padStart(2, "0");
+    const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, "0");
+    const ss = String(totalSec % 60).padStart(2, "0");
+    const mmm = String(Math.floor(ms % 1000)).padStart(3, "0");
+    return `${hh}:${mm}:${ss}${sep}${mmm}`;
+  };
+
+  const buildSrt = () =>
+    transcriptSegments
+      .map(
+        (seg, i) =>
+          `${i + 1}\n${formatTimestamp(seg.startMs, ",")} --> ${formatTimestamp(
+            seg.endMs,
+            ",",
+          )}\n${seg.text}\n`,
+      )
+      .join("\n");
+
+  const buildVtt = () =>
+    "WEBVTT\n\n" +
+    transcriptSegments
+      .map(
+        (seg) =>
+          `${formatTimestamp(seg.startMs, ".")} --> ${formatTimestamp(
+            seg.endMs,
+            ".",
+          )}\n${seg.text}\n`,
+      )
+      .join("\n");
+
+  const downloadBlob = (content: string, filename: string, mime: string) => {
+    const blob = new Blob([content], { type: `${mime};charset=utf-8` });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleExportSrt = () =>
+    downloadBlob(buildSrt(), "speakit-transcript.srt", "application/x-subrip");
+  const handleExportVtt = () =>
+    downloadBlob(buildVtt(), "speakit-transcript.vtt", "text/vtt");
 
   const handleDownloadText = () => {
     const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
@@ -531,6 +614,16 @@ export default function Home() {
               <Button variant="ghost" size="sm" onClick={handleDownloadText} className="gap-1.5 rounded-full text-xs h-8" data-testid="button-download-transcript">
                 <Download className="w-3.5 h-3.5" /> Download .txt
               </Button>
+              {transcriptSegments.length > 0 && (
+                <>
+                  <Button variant="ghost" size="sm" onClick={handleExportSrt} className="gap-1.5 rounded-full text-xs h-8" data-testid="button-export-srt">
+                    <Download className="w-3.5 h-3.5" /> SRT
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={handleExportVtt} className="gap-1.5 rounded-full text-xs h-8" data-testid="button-export-vtt">
+                    <Download className="w-3.5 h-3.5" /> VTT
+                  </Button>
+                </>
+              )}
               {webhookUrl.trim() && (
                 <Button variant="ghost" size="sm" onClick={handleSendToWebhook} className="gap-1.5 rounded-full text-xs h-8" data-testid="button-send-webhook">
                   <Send className="w-3.5 h-3.5" /> Send to webhook
@@ -606,6 +699,14 @@ export default function Home() {
               <Square className="w-5 h-5 fill-current" />
             </Button>
           </div>
+
+          {(isPlaying || isPaused) && spokenText && (
+            <ReadingHighlighter
+              text={spokenText}
+              currentCharIndex={currentCharIndex}
+              isPaused={isPaused}
+            />
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-8 pt-4 border-t">
             <div className="space-y-3">
