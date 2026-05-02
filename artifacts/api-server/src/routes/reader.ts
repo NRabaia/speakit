@@ -2,10 +2,12 @@ import { Router, type IRouter } from "express";
 import { promises as dns } from "node:dns";
 import net from "node:net";
 import { Agent, fetch as undiciFetch, type Dispatcher } from "undici";
+import { Readability } from "@mozilla/readability";
+import { JSDOM } from "jsdom";
 
 const router: IRouter = Router();
 
-const MAX_BYTES = 2 * 1024 * 1024;
+const MAX_BYTES = 5 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 10_000;
 const MAX_REDIRECTS = 5;
 
@@ -145,7 +147,14 @@ function pinnedDispatcher(address: string, family: 4 | 6): Dispatcher {
   });
 }
 
-function stripHtml(html: string): { title: string; text: string } {
+interface ExtractedArticle {
+  title: string;
+  text: string;
+  byline: string;
+  siteName: string;
+}
+
+function fallbackStrip(html: string): ExtractedArticle {
   const titleMatch = html.match(/<title[^>]*>([^<]*)<\/title>/i);
   const title = titleMatch ? titleMatch[1].trim() : "";
   let body = html.replace(/<script[\s\S]*?<\/script>/gi, " ");
@@ -161,7 +170,29 @@ function stripHtml(html: string): { title: string; text: string } {
     .replace(/&#39;/g, "'")
     .replace(/&[a-zA-Z0-9#]+;/g, " ");
   body = body.replace(/\s+/g, " ").trim();
-  return { title, text: body };
+  return { title, text: body, byline: "", siteName: "" };
+}
+
+// Run Mozilla Readability on the HTML to extract the readable article body.
+// Falls back to plain HTML stripping when the page isn't article-shaped.
+function extractArticle(html: string, sourceUrl: string): ExtractedArticle {
+  try {
+    const dom = new JSDOM(html, { url: sourceUrl });
+    const reader = new Readability(dom.window.document);
+    const article = reader.parse();
+    if (article && article.textContent && article.textContent.trim()) {
+      const text = article.textContent.replace(/\n{3,}/g, "\n\n").trim();
+      return {
+        title: (article.title || "").trim(),
+        text,
+        byline: (article.byline || "").trim(),
+        siteName: (article.siteName || "").trim(),
+      };
+    }
+  } catch {
+    // fall through to naive stripper
+  }
+  return fallbackStrip(html);
 }
 
 router.get("/reader/status", (_req, res) => {
@@ -181,12 +212,16 @@ router.post("/reader/fetch", async (req, res) => {
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  // Track every per-hop pinned dispatcher so we can close them in `finally`
+  // and avoid leaking sockets/keep-alive resources under load.
+  const dispatchers: Dispatcher[] = [];
 
   try {
     let upstream: Response | null = null;
     let hops = 0;
     while (hops <= MAX_REDIRECTS) {
       const dispatcher = pinnedDispatcher(validated.address, validated.family);
+      dispatchers.push(dispatcher);
       upstream = (await undiciFetch(validated.url.toString(), {
         signal: controller.signal,
         redirect: "manual",
@@ -257,11 +292,16 @@ router.post("/reader/fetch", async (req, res) => {
     const raw = buffer.toString("utf8");
 
     if (isHtml) {
-      const { title, text } = stripHtml(raw);
-      return res.json({ title, text, sourceUrl: validated.url.toString() });
+      const article = extractArticle(raw, validated.url.toString());
+      return res.json({
+        ...article,
+        sourceUrl: validated.url.toString(),
+      });
     }
     return res.json({
       title: "",
+      byline: "",
+      siteName: "",
       text: raw.replace(/\s+/g, " ").trim(),
       sourceUrl: validated.url.toString(),
     });
@@ -275,6 +315,8 @@ router.post("/reader/fetch", async (req, res) => {
       .json({ error: e?.message || "Failed to fetch URL" });
   } finally {
     clearTimeout(timeout);
+    // Close every per-hop dispatcher so we don't retain idle sockets.
+    await Promise.allSettled(dispatchers.map((d) => d.close()));
   }
 });
 

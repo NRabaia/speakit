@@ -7,3 +7,6 @@
  */
 
 export * from "./healthStatus";
+export * from "./readerArticle";
+export * from "./readerFetchRequest";
+export * from "./readerStatus";

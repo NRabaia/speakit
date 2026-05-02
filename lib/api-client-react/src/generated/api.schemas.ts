@@ -8,3 +8,19 @@
 export interface HealthStatus {
   status: string;
 }
+
+export interface ReaderStatus {
+  enabled: boolean;
+}
+
+export interface ReaderFetchRequest {
+  url: string;
+}
+
+export interface ReaderArticle {
+  title: string;
+  text: string;
+  byline: string;
+  siteName: string;
+  sourceUrl: string;
+}

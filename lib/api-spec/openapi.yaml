@@ -10,6 +10,8 @@ servers:
 tags:
   - name: health
     description: Health operations
+  - name: reader
+    description: Reader Mode — server-side article extraction
 paths:
   /healthz:
     get:
@@ -24,6 +26,51 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+  /reader/status:
+    get:
+      operationId: readerStatus
+      tags: [reader]
+      summary: Reader Mode availability
+      responses:
+        "200":
+          description: Whether the URL fetch endpoint is enabled on this server
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReaderStatus"
+  /reader/fetch:
+    post:
+      operationId: readerFetch
+      tags: [reader]
+      summary: Fetch a public URL and extract its readable article body
+      description: |
+        Fetches the given http(s) URL server-side (bypassing browser CORS),
+        runs Mozilla Readability on the HTML, and returns the article title,
+        byline, site name, and plain-text body. Private/internal addresses
+        are refused.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReaderFetchRequest"
+      responses:
+        "200":
+          description: Extracted article
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReaderArticle"
+        "400":
+          description: Invalid or refused URL
+        "413":
+          description: Page exceeded size limit
+        "415":
+          description: Unsupported content-type
+        "502":
+          description: Upstream fetch failed
+        "504":
+          description: Upstream fetch timed out
 components:
   schemas:
     HealthStatus:
@@ -33,4 +80,39 @@ components:
           type: string
       required:
         - status
+    ReaderStatus:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+      required:
+        - enabled
+    ReaderFetchRequest:
+      type: object
+      properties:
+        url:
+          type: string
+          format: uri
+      required:
+        - url
+    ReaderArticle:
+      type: object
+      properties:
+        title:
+          type: string
+        text:
+          type: string
+        byline:
+          type: string
+        siteName:
+          type: string
+        sourceUrl:
+          type: string
+          format: uri
+      required:
+        - title
+        - text
+        - byline
+        - siteName
+        - sourceUrl
 

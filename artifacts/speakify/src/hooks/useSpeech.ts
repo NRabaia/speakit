@@ -96,8 +96,11 @@ export function useSpeech() {
     const params = new URLSearchParams(window.location.search);
     const textParam = params.get("text");
     const autoplayParam = params.get("autoplay") === "true";
+    // If ?url= is present, Reader Mode owns the text — skip ?text= so the
+    // article body wins (Home.tsx handles the URL fetch + autoplay).
+    const hasUrlParam = !!params.get("url");
 
-    if (textParam) {
+    if (textParam && !hasUrlParam) {
       handleSetText(textParam);
     }
 
@@ -117,7 +120,7 @@ export function useSpeech() {
     loadVoices();
     window.speechSynthesis.onvoiceschanged = loadVoices;
 
-    if (textParam && autoplayParam) {
+    if (textParam && autoplayParam && !hasUrlParam) {
       // Defer so voices have a chance to load, then route through speakText
       // for boundary-event highlighting parity with manual playback.
       setTimeout(() => speakText(textParam), 500);

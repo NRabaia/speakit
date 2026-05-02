@@ -14,3 +14,30 @@ import * as zod from "zod";
 export const HealthCheckResponse = zod.object({
   status: zod.string(),
 });
+
+/**
+ * @summary Reader Mode availability
+ */
+export const ReaderStatusResponse = zod.object({
+  enabled: zod.boolean(),
+});
+
+/**
+ * Fetches the given http(s) URL server-side (bypassing browser CORS),
+runs Mozilla Readability on the HTML, and returns the article title,
+byline, site name, and plain-text body. Private/internal addresses
+are refused.
+
+ * @summary Fetch a public URL and extract its readable article body
+ */
+export const ReaderFetchBody = zod.object({
+  url: zod.string().url(),
+});
+
+export const ReaderFetchResponse = zod.object({
+  title: zod.string(),
+  text: zod.string(),
+  byline: zod.string(),
+  siteName: zod.string(),
+  sourceUrl: zod.string().url(),
+});

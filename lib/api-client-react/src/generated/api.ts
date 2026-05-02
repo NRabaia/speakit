@@ -5,18 +5,26 @@
  * API specification
  * OpenAPI spec version: 0.1.0
  */
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import type {
+  MutationFunction,
   QueryFunction,
   QueryKey,
+  UseMutationOptions,
+  UseMutationResult,
   UseQueryOptions,
   UseQueryResult,
 } from "@tanstack/react-query";
 
-import type { HealthStatus } from "./api.schemas";
+import type {
+  HealthStatus,
+  ReaderArticle,
+  ReaderFetchRequest,
+  ReaderStatus,
+} from "./api.schemas";
 
 import { customFetch } from "../custom-fetch";
-import type { ErrorType } from "../custom-fetch";
+import type { ErrorType, BodyType } from "../custom-fetch";
 
 type AwaitedInput<T> = PromiseLike<T> | T;
 
@@ -99,3 +107,169 @@ export function useHealthCheck<
 
   return { ...query, queryKey: queryOptions.queryKey };
 }
+
+/**
+ * @summary Reader Mode availability
+ */
+export const getReaderStatusUrl = () => {
+  return `/api/reader/status`;
+};
+
+export const readerStatus = async (
+  options?: RequestInit,
+): Promise<ReaderStatus> => {
+  return customFetch<ReaderStatus>(getReaderStatusUrl(), {
+    ...options,
+    method: "GET",
+  });
+};
+
+export const getReaderStatusQueryKey = () => {
+  return [`/api/reader/status`] as const;
+};
+
+export const getReaderStatusQueryOptions = <
+  TData = Awaited<ReturnType<typeof readerStatus>>,
+  TError = ErrorType<unknown>,
+>(options?: {
+  query?: UseQueryOptions<
+    Awaited<ReturnType<typeof readerStatus>>,
+    TError,
+    TData
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}) => {
+  const { query: queryOptions, request: requestOptions } = options ?? {};
+
+  const queryKey = queryOptions?.queryKey ?? getReaderStatusQueryKey();
+
+  const queryFn: QueryFunction<Awaited<ReturnType<typeof readerStatus>>> = ({
+    signal,
+  }) => readerStatus({ signal, ...requestOptions });
+
+  return { queryKey, queryFn, ...queryOptions } as UseQueryOptions<
+    Awaited<ReturnType<typeof readerStatus>>,
+    TError,
+    TData
+  > & { queryKey: QueryKey };
+};
+
+export type ReaderStatusQueryResult = NonNullable<
+  Awaited<ReturnType<typeof readerStatus>>
+>;
+export type ReaderStatusQueryError = ErrorType<unknown>;
+
+/**
+ * @summary Reader Mode availability
+ */
+
+export function useReaderStatus<
+  TData = Awaited<ReturnType<typeof readerStatus>>,
+  TError = ErrorType<unknown>,
+>(options?: {
+  query?: UseQueryOptions<
+    Awaited<ReturnType<typeof readerStatus>>,
+    TError,
+    TData
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}): UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+  const queryOptions = getReaderStatusQueryOptions(options);
+
+  const query = useQuery(queryOptions) as UseQueryResult<TData, TError> & {
+    queryKey: QueryKey;
+  };
+
+  return { ...query, queryKey: queryOptions.queryKey };
+}
+
+/**
+ * Fetches the given http(s) URL server-side (bypassing browser CORS),
+runs Mozilla Readability on the HTML, and returns the article title,
+byline, site name, and plain-text body. Private/internal addresses
+are refused.
+
+ * @summary Fetch a public URL and extract its readable article body
+ */
+export const getReaderFetchUrl = () => {
+  return `/api/reader/fetch`;
+};
+
+export const readerFetch = async (
+  readerFetchRequest: ReaderFetchRequest,
+  options?: RequestInit,
+): Promise<ReaderArticle> => {
+  return customFetch<ReaderArticle>(getReaderFetchUrl(), {
+    ...options,
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...options?.headers },
+    body: JSON.stringify(readerFetchRequest),
+  });
+};
+
+export const getReaderFetchMutationOptions = <
+  TError = ErrorType<void>,
+  TContext = unknown,
+>(options?: {
+  mutation?: UseMutationOptions<
+    Awaited<ReturnType<typeof readerFetch>>,
+    TError,
+    { data: BodyType<ReaderFetchRequest> },
+    TContext
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}): UseMutationOptions<
+  Awaited<ReturnType<typeof readerFetch>>,
+  TError,
+  { data: BodyType<ReaderFetchRequest> },
+  TContext
+> => {
+  const mutationKey = ["readerFetch"];
+  const { mutation: mutationOptions, request: requestOptions } = options
+    ? options.mutation &&
+      "mutationKey" in options.mutation &&
+      options.mutation.mutationKey
+      ? options
+      : { ...options, mutation: { ...options.mutation, mutationKey } }
+    : { mutation: { mutationKey }, request: undefined };
+
+  const mutationFn: MutationFunction<
+    Awaited<ReturnType<typeof readerFetch>>,
+    { data: BodyType<ReaderFetchRequest> }
+  > = (props) => {
+    const { data } = props ?? {};
+
+    return readerFetch(data, requestOptions);
+  };
+
+  return { mutationFn, ...mutationOptions };
+};
+
+export type ReaderFetchMutationResult = NonNullable<
+  Awaited<ReturnType<typeof readerFetch>>
+>;
+export type ReaderFetchMutationBody = BodyType<ReaderFetchRequest>;
+export type ReaderFetchMutationError = ErrorType<void>;
+
+/**
+ * @summary Fetch a public URL and extract its readable article body
+ */
+export const useReaderFetch = <
+  TError = ErrorType<void>,
+  TContext = unknown,
+>(options?: {
+  mutation?: UseMutationOptions<
+    Awaited<ReturnType<typeof readerFetch>>,
+    TError,
+    { data: BodyType<ReaderFetchRequest> },
+    TContext
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}): UseMutationResult<
+  Awaited<ReturnType<typeof readerFetch>>,
+  TError,
+  { data: BodyType<ReaderFetchRequest> },
+  TContext
+> => {
+  return useMutation(getReaderFetchMutationOptions(options));
+};

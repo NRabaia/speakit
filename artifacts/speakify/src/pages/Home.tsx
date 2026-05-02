@@ -181,6 +181,15 @@ export default function Home() {
   }, []);
   const trustedParentOrigin = useRef<string | null>(null);
 
+  // Reader Mode exposes its URL fetcher so we can auto-load `?url=` on mount.
+  const readerFetchUrlRef = useRef<((url: string) => Promise<string | null>) | null>(null);
+  const registerReaderFetchUrl = useCallback(
+    (fn: (url: string) => Promise<string | null>) => {
+      readerFetchUrlRef.current = fn;
+    },
+    [],
+  );
+
   // URL params on mount
   useEffect(() => {
     setOrigin(window.location.origin);
@@ -191,7 +200,27 @@ export default function Home() {
     if (langParam) setLanguage(langParam);
     if (params.get("speakresponse") === "true") setSpeakResponse(true);
     trustedParentOrigin.current = params.get("parentorigin");
-  }, []);
+
+    // ?url=… auto-loads via Reader Mode and (when ?autoplay=true) starts TTS.
+    // URL wins over ?text= when both are present.
+    const urlParam = params.get("url");
+    if (urlParam) {
+      const autoplay = params.get("autoplay") === "true";
+      // Defer one tick so ReaderMode mounts and registers its fetcher.
+      const timer = setInterval(() => {
+        if (readerFetchUrlRef.current) {
+          clearInterval(timer);
+          readerFetchUrlRef.current(urlParam).then((loaded) => {
+            if (loaded && autoplay) {
+              setTimeout(() => speakText(loaded), 400);
+            }
+          });
+        }
+      }, 50);
+      // Stop polling after 5s no matter what
+      setTimeout(() => clearInterval(timer), 5000);
+    }
+  }, [speakText]);
 
   // Persist settings whenever they change
   useEffect(() => {
@@ -560,7 +589,12 @@ export default function Home() {
           </Button>
         </header>
 
-        <ReaderMode onLoad={handleReaderLoad} />
+        <ReaderMode
+          onLoad={handleReaderLoad}
+          onError={(msg) => showToast("err", msg)}
+          registerFetchUrl={registerReaderFetchUrl}
+          aiUpgradeAnchorId="ai-upgrade-anchor"
+        />
 
         {/* Text Area */}
         <div className="space-y-3">
@@ -787,7 +821,9 @@ export default function Home() {
           </div>
         </div>
 
-        <VoiceAssistant onSpeak={speakText} />
+        <div id="ai-upgrade-anchor" className="rounded-2xl scroll-mt-6 transition-shadow">
+          <VoiceAssistant onSpeak={speakText} />
+        </div>
 
         {/* Webhook config card */}
         {!micUnsupported && (
@@ -869,6 +905,7 @@ export default function Home() {
             <Tabs defaultValue="tts" className="p-6 space-y-4">
               <TabsList className="w-full">
                 <TabsTrigger value="tts" className="flex-1">Text to Speech</TabsTrigger>
+                <TabsTrigger value="reader" className="flex-1">Reader Mode</TabsTrigger>
                 <TabsTrigger value="stt" className="flex-1">Speech to Text</TabsTrigger>
                 <TabsTrigger value="js" className="flex-1">JavaScript</TabsTrigger>
               </TabsList>
@@ -903,6 +940,50 @@ export default function Home() {
                     <tbody className="divide-y">
                       <tr><td className="px-4 py-2.5 font-mono text-primary">?text</td><td className="px-4 py-2.5 text-muted-foreground font-mono">string</td><td className="px-4 py-2.5">Text to speak (URL-encoded)</td></tr>
                       <tr><td className="px-4 py-2.5 font-mono text-primary">?autoplay</td><td className="px-4 py-2.5 text-muted-foreground font-mono">boolean</td><td className="px-4 py-2.5">Start speaking immediately</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </TabsContent>
+
+              {/* Reader Mode tab */}
+              <TabsContent value="reader" className="space-y-4 mt-4">
+                <p className="text-sm text-muted-foreground">
+                  Drop a document or paste an article URL — SpeakIt extracts the readable text and reads it aloud. Auto-load any article by passing <code className="bg-muted px-1 rounded">?url=</code> in the link.
+                </p>
+                <div className="space-y-3">
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Auto-load an article</div>
+                  <CodeBlock>{`${origin}/?url=https://example.com/article`}</CodeBlock>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Auto-load &amp; auto-play</div>
+                  <CodeBlock>{`${origin}/?url=https://example.com/article&autoplay=true`}</CodeBlock>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Server-side fetch endpoint (curl)</div>
+                  <CodeBlock>{`curl -X POST ${origin}/api/reader/fetch \\
+  -H "Content-Type: application/json" \\
+  -d '{"url": "https://example.com/article"}'
+
+# Response:
+# {
+#   "title":     "Article title",
+#   "byline":    "Author name",
+#   "siteName":  "Example.com",
+#   "text":      "Full readable article body…",
+#   "sourceUrl": "https://example.com/article"
+# }`}</CodeBlock>
+                </div>
+                <div className="rounded-xl border overflow-hidden text-sm mt-2">
+                  <table className="w-full">
+                    <thead className="bg-muted">
+                      <tr>
+                        <th className="px-4 py-2.5 text-left font-medium">Source</th>
+                        <th className="px-4 py-2.5 text-left font-medium">Supported types</th>
+                        <th className="px-4 py-2.5 text-left font-medium">Limit</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y">
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">Documents</td><td className="px-4 py-2.5 text-muted-foreground">.txt, .md, .csv, .json, .xml, .html</td><td className="px-4 py-2.5">10 MB</td></tr>
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">PDF</td><td className="px-4 py-2.5 text-muted-foreground">.pdf (embedded text only — no OCR)</td><td className="px-4 py-2.5">10 MB</td></tr>
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">Word</td><td className="px-4 py-2.5 text-muted-foreground">.docx</td><td className="px-4 py-2.5">10 MB</td></tr>
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">Audio</td><td className="px-4 py-2.5 text-muted-foreground">.mp3, .wav, .m4a, .webm, .ogg → AI integration required</td><td className="px-4 py-2.5">—</td></tr>
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">URL</td><td className="px-4 py-2.5 text-muted-foreground">Any public http(s) article (Mozilla Readability)</td><td className="px-4 py-2.5">5 MB</td></tr>
                     </tbody>
                   </table>
                 </div>
