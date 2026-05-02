@@ -4,6 +4,8 @@ import { useRecognition } from "@/hooks/useRecognition";
 import { useHistory } from "@/hooks/useHistory";
 import { HistoryPanel } from "@/components/HistoryPanel";
 import { ReadingHighlighter } from "@/components/ReadingHighlighter";
+import { ReaderMode } from "@/components/ReaderMode";
+import { VoiceAssistant } from "@/components/VoiceAssistant";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
@@ -385,6 +387,16 @@ export default function Home() {
     lastSegmentEndMsRef.current = 0;
   };
 
+  const handleReaderLoad = useCallback(
+    (loaded: string, source?: string) => {
+      confirmedTextRef.current = loaded;
+      setText(loaded);
+      setInterimText("");
+      if (source) showToast("info", `Loaded "${source}"`);
+    },
+    [setText, showToast],
+  );
+
   // Format ms → "HH:MM:SS,mmm" for SRT or "HH:MM:SS.mmm" for VTT
   const formatTimestamp = (ms: number, sep: "," | ".") => {
     const totalSec = Math.floor(ms / 1000);
@@ -521,6 +533,8 @@ export default function Home() {
             {theme === "dark" ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
           </Button>
         </header>
+
+        <ReaderMode onLoad={handleReaderLoad} />
 
         {/* Text Area */}
         <div className="space-y-3">
@@ -746,6 +760,8 @@ export default function Home() {
             </div>
           </div>
         </div>
+
+        <VoiceAssistant onSpeak={speakText} />
 
         {/* Webhook config card */}
         {!micUnsupported && (
