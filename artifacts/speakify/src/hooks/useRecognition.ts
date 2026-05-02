@@ -1,12 +1,13 @@
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
 
 type RecognitionStatus = "idle" | "listening" | "unsupported";
 
 interface UseRecognitionOptions {
   onTranscript: (text: string, isFinal: boolean) => void;
+  onFinalTranscript?: (text: string) => void;
 }
 
-export function useRecognition({ onTranscript }: UseRecognitionOptions) {
+export function useRecognition({ onTranscript, onFinalTranscript }: UseRecognitionOptions) {
   const [status, setStatus] = useState<RecognitionStatus>(() => {
     const SR =
       (window as any).SpeechRecognition ||
@@ -16,6 +17,11 @@ export function useRecognition({ onTranscript }: UseRecognitionOptions) {
 
   const recognitionRef = useRef<any>(null);
   const interimRef = useRef("");
+  // Keep a stable ref to the callbacks so recognition.onresult doesn't go stale
+  const onTranscriptRef = useRef(onTranscript);
+  const onFinalRef = useRef(onFinalTranscript);
+  useEffect(() => { onTranscriptRef.current = onTranscript; }, [onTranscript]);
+  useEffect(() => { onFinalRef.current = onFinalTranscript; }, [onFinalTranscript]);
 
   const start = useCallback(() => {
     const SR =
@@ -43,10 +49,11 @@ export function useRecognition({ onTranscript }: UseRecognitionOptions) {
       }
       if (final) {
         interimRef.current = "";
-        onTranscript(final, true);
+        onTranscriptRef.current(final, true);
+        onFinalRef.current?.(final);
       } else {
         interimRef.current = interim;
-        onTranscript(interim, false);
+        onTranscriptRef.current(interim, false);
       }
     };
 
@@ -63,7 +70,7 @@ export function useRecognition({ onTranscript }: UseRecognitionOptions) {
 
     recognitionRef.current = recognition;
     recognition.start();
-  }, [onTranscript]);
+  }, []);
 
   const stop = useCallback(() => {
     recognitionRef.current?.stop();
@@ -80,5 +87,5 @@ export function useRecognition({ onTranscript }: UseRecognitionOptions) {
     }
   }, [status, start, stop]);
 
-  return { status, toggle, stop };
+  return { status, toggle, start, stop };
 }
