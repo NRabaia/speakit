@@ -13,7 +13,7 @@ import { useTheme } from "@/components/ThemeProvider";
 import {
   Play, Pause, Square, Moon, Sun, LinkIcon, AlertCircle,
   Mic, MicOff, Copy, Check, Webhook, Zap, ChevronDown,
-  Languages, Trash2, Download, Send, Volume2,
+  Languages, Trash2, Download, Send, Volume2, Keyboard,
 } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -182,6 +182,39 @@ export default function Home() {
     addToHistory(text);
     speak();
   }, [addToHistory, speak, text]);
+
+  // Keyboard shortcuts: Space toggles play/pause, Escape stops.
+  // Ignored when typing in inputs, textareas, or contenteditable elements.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const isEditable =
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target?.isContentEditable;
+      if (isEditable) return;
+
+      if (e.code === "Space" || e.key === " ") {
+        e.preventDefault();
+        if (isPlaying) {
+          pause();
+        } else if (isPaused) {
+          resume();
+        } else if (text.trim()) {
+          handleSpeak();
+        }
+      } else if (e.key === "Escape") {
+        if (isPlaying || isPaused) {
+          e.preventDefault();
+          stop();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isPlaying, isPaused, text, handleSpeak, pause, resume, stop]);
 
   const handleSelectHistory = useCallback(
     (selected: string) => {
@@ -530,9 +563,24 @@ export default function Home() {
 
         {/* TTS Controls */}
         <div className="bg-card border rounded-3xl p-6 shadow-sm space-y-8">
-          <span className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">
-            Text to Speech
-          </span>
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <span className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">
+              Text to Speech
+            </span>
+            <div
+              className="flex items-center gap-2 text-xs text-muted-foreground"
+              data-testid="keyboard-shortcuts-legend"
+              title="Keyboard shortcuts (active when not typing)"
+            >
+              <Keyboard className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Shortcuts:</span>
+              <kbd className="px-1.5 py-0.5 rounded border bg-background font-mono text-[10px] leading-none">Space</kbd>
+              <span className="hidden sm:inline">play/pause</span>
+              <span className="text-muted-foreground/50">·</span>
+              <kbd className="px-1.5 py-0.5 rounded border bg-background font-mono text-[10px] leading-none">Esc</kbd>
+              <span className="hidden sm:inline">stop</span>
+            </div>
+          </div>
 
           <div className="flex items-center justify-center gap-4">
             {isPlaying ? (
