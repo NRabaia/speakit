@@ -5,9 +5,10 @@ type RecognitionStatus = "idle" | "listening" | "unsupported";
 interface UseRecognitionOptions {
   onTranscript: (text: string, isFinal: boolean) => void;
   onFinalTranscript?: (text: string) => void;
+  language?: string;
 }
 
-export function useRecognition({ onTranscript, onFinalTranscript }: UseRecognitionOptions) {
+export function useRecognition({ onTranscript, onFinalTranscript, language = "en-US" }: UseRecognitionOptions) {
   const [status, setStatus] = useState<RecognitionStatus>(() => {
     const SR =
       (window as any).SpeechRecognition ||
@@ -17,11 +18,18 @@ export function useRecognition({ onTranscript, onFinalTranscript }: UseRecogniti
 
   const recognitionRef = useRef<any>(null);
   const interimRef = useRef("");
-  // Keep a stable ref to the callbacks so recognition.onresult doesn't go stale
+
   const onTranscriptRef = useRef(onTranscript);
   const onFinalRef = useRef(onFinalTranscript);
+  const langRef = useRef(language);
   useEffect(() => { onTranscriptRef.current = onTranscript; }, [onTranscript]);
   useEffect(() => { onFinalRef.current = onFinalTranscript; }, [onFinalTranscript]);
+  useEffect(() => {
+    langRef.current = language;
+    if (recognitionRef.current) {
+      recognitionRef.current.lang = language;
+    }
+  }, [language]);
 
   const start = useCallback(() => {
     const SR =
@@ -32,7 +40,7 @@ export function useRecognition({ onTranscript, onFinalTranscript }: UseRecogniti
     const recognition = new SR();
     recognition.continuous = true;
     recognition.interimResults = true;
-    recognition.lang = "en-US";
+    recognition.lang = langRef.current;
 
     recognition.onstart = () => setStatus("listening");
 

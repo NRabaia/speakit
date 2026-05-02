@@ -11,9 +11,50 @@ import { useTheme } from "@/components/ThemeProvider";
 import {
   Play, Pause, Square, Moon, Sun, LinkIcon, AlertCircle,
   Mic, MicOff, Copy, Check, Webhook, Zap, ChevronDown,
+  Languages, Trash2, Download, Send, Volume2,
 } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+
+const STT_LANGUAGES = [
+  { code: "en-US", name: "English (US)" },
+  { code: "en-GB", name: "English (UK)" },
+  { code: "es-ES", name: "Spanish (Spain)" },
+  { code: "es-MX", name: "Spanish (Mexico)" },
+  { code: "fr-FR", name: "French" },
+  { code: "de-DE", name: "German" },
+  { code: "it-IT", name: "Italian" },
+  { code: "pt-BR", name: "Portuguese (Brazil)" },
+  { code: "ru-RU", name: "Russian" },
+  { code: "ja-JP", name: "Japanese" },
+  { code: "ko-KR", name: "Korean" },
+  { code: "zh-CN", name: "Chinese (Simplified)" },
+  { code: "zh-TW", name: "Chinese (Traditional)" },
+  { code: "hi-IN", name: "Hindi" },
+  { code: "ar-SA", name: "Arabic" },
+  { code: "nl-NL", name: "Dutch" },
+  { code: "pl-PL", name: "Polish" },
+  { code: "tr-TR", name: "Turkish" },
+];
+
+const STORAGE_KEY = "speakit:settings:v1";
+type StoredSettings = {
+  webhookUrl?: string;
+  autoCopy?: boolean;
+  speakResponse?: boolean;
+  language?: string;
+  rate?: number;
+  pitch?: number;
+  voiceName?: string;
+};
+
+function readStored(): StoredSettings {
+  try {
+    return JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+  } catch {
+    return {};
+  }
+}
 
 function CodeBlock({ children }: { children: string }) {
   const [copied, setCopied] = useState(false);
@@ -37,36 +78,103 @@ function CodeBlock({ children }: { children: string }) {
   );
 }
 
+// Try to extract speakable text from a webhook response.
+// Accepts: plain text, { text }, { response }, { message }, { content }, { reply },
+// or OpenAI/Anthropic-shaped { choices: [{message:{content}}] } / { content: [{text}] }
+function extractSpeakableText(body: string): string | null {
+  const trimmed = body.trim();
+  if (!trimmed) return null;
+  // Try JSON first
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const obj = JSON.parse(trimmed);
+      if (typeof obj === "string") return obj;
+      const direct = obj.text || obj.response || obj.message || obj.reply || obj.content || obj.output;
+      if (typeof direct === "string") return direct;
+      // OpenAI-style chat completion
+      const openaiMsg = obj?.choices?.[0]?.message?.content;
+      if (typeof openaiMsg === "string") return openaiMsg;
+      // Anthropic-style content array
+      if (Array.isArray(obj.content)) {
+        const joined = obj.content.map((p: any) => (typeof p === "string" ? p : p?.text || "")).join(" ").trim();
+        if (joined) return joined;
+      }
+      return null;
+    } catch {
+      // fall through to plain text
+    }
+  }
+  return trimmed;
+}
+
 export default function Home() {
+  const stored = readStored();
+
   const {
     text, setText, isPlaying, isPaused,
     voices, selectedVoice, setVoice,
     rate, setRate, pitch, setPitch,
-    speak, pause, resume, stop, isSupported,
+    speak, speakText, pause, resume, stop, isSupported,
   } = useSpeech();
 
   const { theme, setTheme } = useTheme();
   const [origin, setOrigin] = useState("");
 
-  // --- STT state ---
+  // STT state
   const confirmedTextRef = useRef(text);
   const [interimText, setInterimText] = useState("");
 
-  // Integration features
-  const [autoCopy, setAutoCopy] = useState(false);
-  const [webhookUrl, setWebhookUrl] = useState("");
-  const [webhookStatus, setWebhookStatus] = useState<"idle" | "sending" | "ok" | "err">("idle");
-  const [transcriptCopied, setTranscriptCopied] = useState(false);
+  // Persisted integration settings (initialized from localStorage)
+  const [autoCopy, setAutoCopy] = useState(stored.autoCopy ?? false);
+  const [speakResponse, setSpeakResponse] = useState(stored.speakResponse ?? false);
+  const [language, setLanguage] = useState(stored.language ?? "en-US");
+  const [webhookUrl, setWebhookUrl] = useState(stored.webhookUrl ?? "");
 
-  // Read URL params on mount
+  const [webhookStatus, setWebhookStatus] = useState<"idle" | "sending" | "ok" | "err">("idle");
+  const [webhookErrMsg, setWebhookErrMsg] = useState("");
+  const [transcriptCopied, setTranscriptCopied] = useState(false);
+  const [toast, setToast] = useState<{ kind: "info" | "err"; msg: string } | null>(null);
+  const showToast = useCallback((kind: "info" | "err", msg: string) => {
+    setToast({ kind, msg });
+    setTimeout(() => setToast(null), 2800);
+  }, []);
+  const trustedParentOrigin = useRef<string | null>(null);
+
+  // URL params on mount
   useEffect(() => {
     setOrigin(window.location.origin);
     const params = new URLSearchParams(window.location.search);
     const webhookParam = params.get("webhook");
     if (webhookParam) setWebhookUrl(decodeURIComponent(webhookParam));
+    const langParam = params.get("lang");
+    if (langParam) setLanguage(langParam);
+    if (params.get("speakresponse") === "true") setSpeakResponse(true);
+    trustedParentOrigin.current = params.get("parentorigin");
   }, []);
 
-  // Keep confirmedTextRef in sync with manual edits
+  // Persist settings whenever they change
+  useEffect(() => {
+    const s: StoredSettings = {
+      webhookUrl, autoCopy, speakResponse, language,
+      rate, pitch, voiceName: selectedVoice?.name,
+    };
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(s)); } catch {}
+  }, [webhookUrl, autoCopy, speakResponse, language, rate, pitch, selectedVoice]);
+
+  // Restore voice/rate/pitch once voices have loaded
+  const restoredRef = useRef(false);
+  useEffect(() => {
+    if (restoredRef.current || voices.length === 0) return;
+    restoredRef.current = true;
+    const s = readStored();
+    if (s.rate != null) setRate(s.rate);
+    if (s.pitch != null) setPitch(s.pitch);
+    if (s.voiceName) {
+      const v = voices.find((vv) => vv.name === s.voiceName);
+      if (v) setVoice(v);
+    }
+  }, [voices, setRate, setPitch, setVoice]);
+
   const handleTextChange = useCallback(
     (e: React.ChangeEvent<HTMLTextAreaElement>) => {
       confirmedTextRef.current = e.target.value;
@@ -76,38 +184,71 @@ export default function Home() {
     [setText],
   );
 
-  // Called on every finalized STT chunk
-  const handleFinalTranscript = useCallback(
-    (chunk: string) => {
-      // Auto-copy: copy the entire accumulated text
-      if (autoCopy) {
-        const full = confirmedTextRef.current;
-        navigator.clipboard.writeText(full).catch(() => {});
-      }
-
-      // Webhook: POST { text, chunk, timestamp } to configured URL
-      if (webhookUrl.trim()) {
-        setWebhookStatus("sending");
-        fetch(webhookUrl.trim(), {
+  // Centralized webhook POST. Used by auto-fire on transcript, manual button, and test.
+  const fireWebhook = useCallback(
+    async (payload: { text: string; chunk: string }) => {
+      const url = webhookUrl.trim();
+      if (!url) return;
+      setWebhookStatus("sending");
+      setWebhookErrMsg("");
+      try {
+        const res = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            text: confirmedTextRef.current,
-            chunk,
-            timestamp: new Date().toISOString(),
-          }),
-        })
-          .then(() => {
-            setWebhookStatus("ok");
-            setTimeout(() => setWebhookStatus("idle"), 2000);
-          })
-          .catch(() => {
-            setWebhookStatus("err");
-            setTimeout(() => setWebhookStatus("idle"), 3000);
-          });
+          body: JSON.stringify({ ...payload, timestamp: new Date().toISOString() }),
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        setWebhookStatus("ok");
+        setTimeout(() => setWebhookStatus("idle"), 2200);
+
+        // If user wants the response spoken, try to parse and speak
+        if (speakResponse) {
+          const body = await res.text();
+          const speakable = extractSpeakableText(body);
+          if (speakable) {
+            speakText(speakable);
+          }
+        }
+      } catch (e: any) {
+        setWebhookStatus("err");
+        setWebhookErrMsg(e?.message || "Request failed (CORS?)");
+        setTimeout(() => setWebhookStatus("idle"), 4000);
       }
     },
-    [autoCopy, webhookUrl],
+    [webhookUrl, speakResponse, speakText],
+  );
+
+  // On every finalized STT chunk: auto-copy + auto-fire webhook + emit postMessage
+  const handleFinalTranscript = useCallback(
+    (chunk: string) => {
+      const fullText = confirmedTextRef.current;
+
+      if (autoCopy) {
+        navigator.clipboard.writeText(fullText).catch(() =>
+          showToast("err", "Auto-copy failed — clipboard access denied"),
+        );
+      }
+
+      if (webhookUrl.trim()) {
+        fireWebhook({ text: fullText, chunk });
+      }
+
+      // Notify parent windows (postMessage bridge).
+      // Use the trusted origin if specified via ?parentorigin=, else "*" for embed-friendliness.
+      const target = trustedParentOrigin.current || "*";
+      const payload = { type: "speakit:transcript", text: fullText, chunk, timestamp: new Date().toISOString() };
+      try {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage(payload, target);
+        }
+        if (window.opener) {
+          window.opener.postMessage(payload, target);
+        }
+      } catch {}
+    },
+    [autoCopy, webhookUrl, fireWebhook, showToast],
   );
 
   const handleTranscript = useCallback(
@@ -128,23 +269,55 @@ export default function Home() {
   const { status: recStatus, toggle: toggleMic, start: startMic } = useRecognition({
     onTranscript: handleTranscript,
     onFinalTranscript: handleFinalTranscript,
+    language,
   });
 
   const isListening = recStatus === "listening";
   const micUnsupported = recStatus === "unsupported";
 
-  // ?autorecord=true — start mic on load
+  // ?autorecord=true
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get("autorecord") === "true" && recStatus === "idle") {
       setTimeout(() => startMic(), 300);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleCopyTranscript = () => {
-    navigator.clipboard.writeText(text);
-    setTranscriptCopied(true);
-    setTimeout(() => setTranscriptCopied(false), 1800);
+    navigator.clipboard.writeText(text)
+      .then(() => {
+        setTranscriptCopied(true);
+        setTimeout(() => setTranscriptCopied(false), 1800);
+      })
+      .catch(() => showToast("err", "Copy failed — clipboard access denied"));
+  };
+
+  const handleClearText = () => {
+    confirmedTextRef.current = "";
+    setText("");
+    setInterimText("");
+  };
+
+  const handleDownloadText = () => {
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    a.download = `speakit-transcript-${stamp}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleSendToWebhook = () => {
+    fireWebhook({ text, chunk: text });
+  };
+
+  const handleTestWebhook = () => {
+    fireWebhook({ text: "This is a test from SpeakIt.", chunk: "This is a test from SpeakIt." });
   };
 
   const handleCopyTtsLink = () => {
@@ -156,7 +329,7 @@ export default function Home() {
     navigator.clipboard.writeText(url.toString());
   };
 
-  const sttShareUrl = `${origin}/?autorecord=true${webhookUrl ? `&webhook=${encodeURIComponent(webhookUrl)}` : ""}`;
+  const sttShareUrl = `${origin}/?autorecord=true${language !== "en-US" ? `&lang=${language}` : ""}${webhookUrl ? `&webhook=${encodeURIComponent(webhookUrl)}` : ""}${speakResponse ? `&speakresponse=true` : ""}`;
 
   if (!isSupported) {
     return (
@@ -180,6 +353,20 @@ export default function Home() {
 
   return (
     <div className="min-h-screen bg-background text-foreground selection:bg-primary/20 transition-colors duration-300">
+      {/* Toast */}
+      {toast && (
+        <div
+          className={`fixed top-6 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 text-xs font-mono px-4 py-2 rounded-full shadow-lg transition-all ${
+            toast.kind === "err"
+              ? "bg-destructive text-destructive-foreground"
+              : "bg-primary text-primary-foreground"
+          }`}
+          data-testid="toast"
+        >
+          {toast.msg}
+        </div>
+      )}
+
       <div className="max-w-3xl mx-auto p-4 sm:p-8 space-y-8 pb-24">
 
         {/* Header */}
@@ -203,32 +390,29 @@ export default function Home() {
 
         {/* Text Area */}
         <div className="space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between flex-wrap gap-2">
             <span className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">Text</span>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              {/* Language selector */}
+              {!micUnsupported && (
+                <Select value={language} onValueChange={setLanguage}>
+                  <SelectTrigger className="h-8 px-3 rounded-full bg-background text-xs gap-1.5 w-auto" data-testid="select-language">
+                    <Languages className="w-3.5 h-3.5 text-muted-foreground" />
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {STT_LANGUAGES.map((l) => (
+                      <SelectItem key={l.code} value={l.code}>{l.name}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
               {/* Auto-copy toggle */}
               {!micUnsupported && (
-                <div className="flex items-center gap-2 text-xs text-muted-foreground mr-2" title="Automatically copy each recognized sentence to clipboard">
+                <div className="flex items-center gap-2 text-xs text-muted-foreground" title="Auto-copy each finalized sentence to clipboard">
                   <span>Auto-copy</span>
-                  <Switch
-                    checked={autoCopy}
-                    onCheckedChange={setAutoCopy}
-                    data-testid="switch-auto-copy"
-                  />
+                  <Switch checked={autoCopy} onCheckedChange={setAutoCopy} data-testid="switch-auto-copy" />
                 </div>
-              )}
-              {/* Copy transcript button */}
-              {text && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={handleCopyTranscript}
-                  className="gap-1.5 rounded-full text-xs"
-                  data-testid="button-copy-transcript"
-                >
-                  {transcriptCopied ? <Check className="w-3.5 h-3.5 text-primary" /> : <Copy className="w-3.5 h-3.5" />}
-                  {transcriptCopied ? "Copied" : "Copy"}
-                </Button>
               )}
               {/* Mic toggle */}
               {!micUnsupported && (
@@ -243,11 +427,7 @@ export default function Home() {
                   }`}
                   data-testid="button-mic-toggle"
                 >
-                  {isListening ? (
-                    <><MicOff className="w-4 h-4" /> Stop</>
-                  ) : (
-                    <><Mic className="w-4 h-4" /> Dictate</>
-                  )}
+                  {isListening ? <><MicOff className="w-4 h-4" /> Stop</> : <><Mic className="w-4 h-4" /> Dictate</>}
                 </Button>
               )}
             </div>
@@ -289,6 +469,27 @@ export default function Home() {
               Recognizing: &ldquo;{interimText}&rdquo;
             </p>
           )}
+
+          {/* Transcript action toolbar */}
+          {text && (
+            <div className="flex items-center gap-1.5 flex-wrap pt-1">
+              <Button variant="ghost" size="sm" onClick={handleCopyTranscript} className="gap-1.5 rounded-full text-xs h-8" data-testid="button-copy-transcript">
+                {transcriptCopied ? <Check className="w-3.5 h-3.5 text-primary" /> : <Copy className="w-3.5 h-3.5" />}
+                {transcriptCopied ? "Copied" : "Copy"}
+              </Button>
+              <Button variant="ghost" size="sm" onClick={handleDownloadText} className="gap-1.5 rounded-full text-xs h-8" data-testid="button-download-transcript">
+                <Download className="w-3.5 h-3.5" /> Download .txt
+              </Button>
+              {webhookUrl.trim() && (
+                <Button variant="ghost" size="sm" onClick={handleSendToWebhook} className="gap-1.5 rounded-full text-xs h-8" data-testid="button-send-webhook">
+                  <Send className="w-3.5 h-3.5" /> Send to webhook
+                </Button>
+              )}
+              <Button variant="ghost" size="sm" onClick={handleClearText} className="gap-1.5 rounded-full text-xs h-8 text-muted-foreground hover:text-destructive" data-testid="button-clear-text">
+                <Trash2 className="w-3.5 h-3.5" /> Clear
+              </Button>
+            </div>
+          )}
         </div>
 
         {/* Webhook status badge */}
@@ -305,7 +506,7 @@ export default function Home() {
             <Webhook className="w-3.5 h-3.5" />
             {webhookStatus === "sending" && "Sending to webhook..."}
             {webhookStatus === "ok" && "Webhook delivered"}
-            {webhookStatus === "err" && "Webhook failed — check URL"}
+            {webhookStatus === "err" && `Webhook failed — ${webhookErrMsg}`}
           </div>
         )}
 
@@ -381,18 +582,19 @@ export default function Home() {
 
         {/* Webhook config card */}
         {!micUnsupported && (
-          <div className="bg-card border rounded-2xl p-6 space-y-4">
+          <div className="bg-card border rounded-2xl p-6 space-y-5">
             <div className="flex items-center gap-3">
-              <div className="h-8 w-8 rounded-xl bg-primary/10 flex items-center justify-center">
+              <div className="h-9 w-9 rounded-xl bg-primary/10 flex items-center justify-center shrink-0">
                 <Zap className="w-4 h-4 text-primary" />
               </div>
               <div>
-                <h3 className="font-semibold text-sm">Webhook — send transcripts anywhere</h3>
+                <h3 className="font-semibold text-sm">Webhook — pipe transcripts to any AI or tool</h3>
                 <p className="text-xs text-muted-foreground mt-0.5">
-                  Every recognized sentence is POSTed as JSON to this URL — works with Zapier, Make, n8n, AI APIs, or your own server.
+                  Each finalized sentence is POSTed as JSON. Works with Zapier, Make, n8n, your own server, or any CORS-enabled endpoint.
                 </p>
               </div>
             </div>
+
             <div className="flex gap-2">
               <Input
                 placeholder="https://your-endpoint.com/hook"
@@ -401,21 +603,41 @@ export default function Home() {
                 className="font-mono text-sm rounded-xl"
                 data-testid="input-webhook-url"
               />
-              {webhookUrl && (
-                <Button variant="outline" size="sm" className="shrink-0 rounded-xl"
-                  onClick={() => {
-                    navigator.clipboard.writeText(JSON.stringify({ text: "hello world", chunk: "hello world", timestamp: new Date().toISOString() }, null, 2));
-                  }}
-                  title="Copy sample payload"
-                >
-                  <Copy className="w-4 h-4" />
-                </Button>
-              )}
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!webhookUrl.trim()}
+                onClick={handleTestWebhook}
+                className="shrink-0 rounded-xl gap-1.5"
+                data-testid="button-test-webhook"
+              >
+                <Send className="w-4 h-4" /> Test
+              </Button>
             </div>
+
+            {/* Speak responses toggle */}
+            <label className="flex items-start gap-3 p-3 rounded-xl bg-muted/40 hover:bg-muted/70 cursor-pointer transition-colors">
+              <Switch
+                checked={speakResponse}
+                onCheckedChange={setSpeakResponse}
+                data-testid="switch-speak-response"
+                className="mt-0.5"
+              />
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-2 text-sm font-medium">
+                  <Volume2 className="w-3.5 h-3.5 text-primary" />
+                  Speak the webhook response
+                </div>
+                <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
+                  Turns SpeakIt into a voice frontend for any AI. Plain text, <code className="bg-background px-1 rounded">{`{text}`}</code>, <code className="bg-background px-1 rounded">{`{response}`}</code>, OpenAI &amp; Anthropic shapes are auto-detected.
+                </p>
+              </div>
+            </label>
+
             {webhookUrl && (
-              <p className="text-xs text-muted-foreground font-mono bg-muted rounded-lg px-3 py-2">
-                POST {`{ "text": "...", "chunk": "...", "timestamp": "..." }`}
-              </p>
+              <div className="text-xs text-muted-foreground font-mono bg-muted rounded-lg px-3 py-2 break-all">
+                POST → {`{ "text": "...", "chunk": "...", "timestamp": "..." }`}
+              </div>
             )}
           </div>
         )}
@@ -480,15 +702,17 @@ export default function Home() {
               {/* STT tab */}
               <TabsContent value="stt" className="space-y-4 mt-4">
                 <p className="text-sm text-muted-foreground">
-                  Start the microphone automatically and stream transcripts to any tool via webhook — works with Zapier, Make, n8n, or direct AI API calls.
+                  Auto-start the mic and stream transcripts to any tool. Combine with <code className="bg-muted px-1 rounded">speakresponse=true</code> to play the API's reply aloud — full voice loop, zero API keys.
                 </p>
                 <div className="space-y-3">
                   <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Auto-start mic</div>
                   <CodeBlock>{`${origin}/?autorecord=true`}</CodeBlock>
-                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Auto-start + send to webhook</div>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Voice assistant link (start mic + webhook + speak reply)</div>
                   <CodeBlock>{sttShareUrl}</CodeBlock>
                   <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Webhook payload (JSON POST)</div>
                   <CodeBlock>{`{\n  "text": "full transcript so far",\n  "chunk": "last recognized sentence",\n  "timestamp": "2024-01-01T12:00:00.000Z"\n}`}</CodeBlock>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Speakable response shapes (auto-detected)</div>
+                  <CodeBlock>{`"plain string"\n{ "text": "..." }\n{ "response": "..." }\n{ "message": "..." }\n{ "reply": "..." }\n// OpenAI:    { "choices": [{ "message": { "content": "..." } }] }\n// Anthropic: { "content": [{ "type": "text", "text": "..." }] }`}</CodeBlock>
                 </div>
                 <div className="rounded-xl border overflow-hidden text-sm mt-2">
                   <table className="w-full">
@@ -502,6 +726,8 @@ export default function Home() {
                     <tbody className="divide-y">
                       <tr><td className="px-4 py-2.5 font-mono text-primary">?autorecord</td><td className="px-4 py-2.5 text-muted-foreground font-mono">boolean</td><td className="px-4 py-2.5">Start mic automatically on load</td></tr>
                       <tr><td className="px-4 py-2.5 font-mono text-primary">?webhook</td><td className="px-4 py-2.5 text-muted-foreground font-mono">URL</td><td className="px-4 py-2.5">Endpoint to POST each transcript chunk to</td></tr>
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">?speakresponse</td><td className="px-4 py-2.5 text-muted-foreground font-mono">boolean</td><td className="px-4 py-2.5">Speak the webhook response aloud</td></tr>
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">?lang</td><td className="px-4 py-2.5 text-muted-foreground font-mono">BCP-47</td><td className="px-4 py-2.5">e.g. <code className="bg-muted px-1 rounded">es-ES</code>, <code className="bg-muted px-1 rounded">ja-JP</code></td></tr>
                     </tbody>
                   </table>
                 </div>
@@ -515,10 +741,28 @@ export default function Home() {
                 <div className="space-y-3">
                   <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Embed in iframe</div>
                   <CodeBlock>{`<iframe\n  src="${origin}/?autorecord=true&webhook=https://your-api.com/hook"\n  allow="microphone"\n  width="100%" height="600"\n></iframe>`}</CodeBlock>
-                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Open as popup &amp; receive transcript</div>
-                  <CodeBlock>{`const win = window.open('${origin}/?autorecord=true');\n\n// Receive transcript via postMessage\nwindow.addEventListener('message', (e) => {\n  if (e.origin !== '${origin}') return;\n  if (e.data?.type === 'speakit:transcript') {\n    console.log('Transcript:', e.data.text);\n  }\n});`}</CodeBlock>
-                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Send text to speak (TTS via iframe)</div>
-                  <CodeBlock>{`const frame = document.querySelector('iframe');\nframe.contentWindow.postMessage(\n  { type: 'speakit:speak', text: 'Hello from my app!' },\n  '${origin}'\n);`}</CodeBlock>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Receive transcripts (parent window)</div>
+                  <CodeBlock>{`window.addEventListener('message', (e) => {\n  if (e.data?.type === 'speakit:transcript') {\n    console.log('full:', e.data.text);\n    console.log('latest sentence:', e.data.chunk);\n  }\n});`}</CodeBlock>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Send text to speak (parent → iframe)</div>
+                  <CodeBlock>{`const frame = document.querySelector('iframe');\nframe.contentWindow.postMessage(\n  { type: 'speakit:speak', text: 'Hello from my app!' },\n  '*'\n);\n\n// Stop playback:\nframe.contentWindow.postMessage({ type: 'speakit:stop' }, '*');`}</CodeBlock>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Open as popup &amp; listen</div>
+                  <CodeBlock>{`const win = window.open('${origin}/?autorecord=true');\nwindow.addEventListener('message', (e) => {\n  if (e.data?.type === 'speakit:transcript') {\n    fetch('/api/process', { method: 'POST', body: JSON.stringify(e.data) });\n  }\n});`}</CodeBlock>
+                </div>
+                <div className="rounded-xl border overflow-hidden text-sm mt-2">
+                  <table className="w-full">
+                    <thead className="bg-muted">
+                      <tr>
+                        <th className="px-4 py-2.5 text-left font-medium">Message type</th>
+                        <th className="px-4 py-2.5 text-left font-medium">Direction</th>
+                        <th className="px-4 py-2.5 text-left font-medium">Payload</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y">
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">speakit:speak</td><td className="px-4 py-2.5 text-muted-foreground">parent → SpeakIt</td><td className="px-4 py-2.5 font-mono">{`{ text: string }`}</td></tr>
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">speakit:stop</td><td className="px-4 py-2.5 text-muted-foreground">parent → SpeakIt</td><td className="px-4 py-2.5 font-mono">—</td></tr>
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">speakit:transcript</td><td className="px-4 py-2.5 text-muted-foreground">SpeakIt → parent</td><td className="px-4 py-2.5 font-mono">{`{ text, chunk, timestamp }`}</td></tr>
+                    </tbody>
+                  </table>
                 </div>
               </TabsContent>
             </Tabs>
