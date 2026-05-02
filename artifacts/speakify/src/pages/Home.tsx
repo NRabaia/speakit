@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useSpeech } from "@/hooks/useSpeech";
 import { useRecognition } from "@/hooks/useRecognition";
+import { useAiSpeech, AI_VOICES, type AiVoice } from "@/hooks/useAiSpeech";
+import { useAiRecognition } from "@/hooks/useAiRecognition";
 import { useHistory } from "@/hooks/useHistory";
 import { HistoryPanel } from "@/components/HistoryPanel";
 import { ReadingHighlighter } from "@/components/ReadingHighlighter";
@@ -17,6 +19,7 @@ import {
   Play, Pause, Square, Moon, Sun, LinkIcon, AlertCircle,
   Mic, MicOff, Copy, Check, Webhook, Zap, ChevronDown,
   Languages, Trash2, Download, Send, Volume2, Keyboard,
+  Sparkles, Loader2,
 } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -51,6 +54,9 @@ type StoredSettings = {
   rate?: number;
   pitch?: number;
   voiceName?: string;
+  aiVoice?: boolean;
+  aiVoiceName?: AiVoice;
+  aiDictation?: boolean;
 };
 
 function readStored(): StoredSettings {
@@ -171,6 +177,33 @@ export default function Home() {
   const [language, setLanguage] = useState(stored.language ?? "en-US");
   const [webhookUrl, setWebhookUrl] = useState(stored.webhookUrl ?? "");
 
+  // Premium AI toggles & voice
+  const [aiVoice, setAiVoice] = useState<boolean>(stored.aiVoice ?? false);
+  const [aiVoiceName, setAiVoiceName] = useState<AiVoice>(
+    stored.aiVoiceName ?? "alloy",
+  );
+  const [aiDictation, setAiDictation] = useState<boolean>(
+    stored.aiDictation ?? false,
+  );
+  // Whether the OpenAI integration is provisioned on the server. `null` while
+  // we're still asking; once known it gates the CTA banner shown when a
+  // premium toggle is on but the integration isn't configured.
+  const [aiAvailable, setAiAvailable] = useState<boolean | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/openai/status")
+      .then((r) => (r.ok ? r.json() : { enabled: false }))
+      .then((d: { enabled?: boolean }) => {
+        if (!cancelled) setAiAvailable(!!d.enabled);
+      })
+      .catch(() => {
+        if (!cancelled) setAiAvailable(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const [webhookStatus, setWebhookStatus] = useState<"idle" | "sending" | "ok" | "err">("idle");
   const [webhookErrMsg, setWebhookErrMsg] = useState("");
   const [transcriptCopied, setTranscriptCopied] = useState(false);
@@ -227,9 +260,11 @@ export default function Home() {
     const s: StoredSettings = {
       webhookUrl, autoCopy, speakResponse, language,
       rate, pitch, voiceName: selectedVoice?.name,
+      aiVoice, aiVoiceName, aiDictation,
     };
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(s)); } catch {}
-  }, [webhookUrl, autoCopy, speakResponse, language, rate, pitch, selectedVoice]);
+  }, [webhookUrl, autoCopy, speakResponse, language, rate, pitch, selectedVoice,
+      aiVoice, aiVoiceName, aiDictation]);
 
   // Restore voice/rate/pitch once voices have loaded
   const restoredRef = useRef(false);
@@ -245,10 +280,61 @@ export default function Home() {
     }
   }, [voices, setRate, setPitch, setVoice]);
 
+  // Premium TTS hook (only used when aiVoice is on)
+  const aiSpeech = useAiSpeech({
+    voice: aiVoiceName,
+    rate,
+    onError: (msg) => showToast("err", msg),
+  });
+
   const handleSpeak = useCallback(() => {
     addToHistory(text);
-    speak();
-  }, [addToHistory, speak, text]);
+    if (aiVoice) {
+      aiSpeech.speak(text);
+    } else {
+      speak();
+    }
+  }, [addToHistory, speak, text, aiVoice, aiSpeech]);
+
+  const handlePause = useCallback(() => {
+    if (aiVoice) aiSpeech.pause();
+    else pause();
+  }, [aiVoice, aiSpeech, pause]);
+
+  const handleResume = useCallback(() => {
+    if (aiVoice) aiSpeech.resume();
+    else resume();
+  }, [aiVoice, aiSpeech, resume]);
+
+  const handleStop = useCallback(() => {
+    if (aiVoice) aiSpeech.stop();
+    else stop();
+  }, [aiVoice, aiSpeech, stop]);
+
+  // Stop the *other* engine if a user flips the toggle mid-playback so we
+  // never have both speaking at once.
+  useEffect(() => {
+    if (aiVoice) stop();
+    else aiSpeech.stop();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aiVoice]);
+
+  const handleDownloadMp3 = useCallback(() => {
+    if (!aiSpeech.audioUrl) return;
+    const a = document.createElement("a");
+    a.href = aiSpeech.audioUrl;
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    a.download = `speakit-${aiVoiceName}-${stamp}.mp3`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }, [aiSpeech.audioUrl, aiVoiceName]);
+
+  // Unified play/pause/stop state used by the controls — driven by whichever
+  // engine is currently active.
+  const playStateIsPlaying = aiVoice ? aiSpeech.isPlaying : isPlaying;
+  const playStateIsPaused = aiVoice ? aiSpeech.isPaused : isPaused;
+  const playStateIsLoading = aiVoice && aiSpeech.isLoading;
 
   // Keyboard shortcuts: Space toggles play/pause, Escape stops.
   // Ignored when typing in inputs, textareas, or contenteditable elements.
@@ -265,23 +351,23 @@ export default function Home() {
 
       if (e.code === "Space" || e.key === " ") {
         e.preventDefault();
-        if (isPlaying) {
-          pause();
-        } else if (isPaused) {
-          resume();
+        if (playStateIsPlaying) {
+          handlePause();
+        } else if (playStateIsPaused) {
+          handleResume();
         } else if (text.trim()) {
           handleSpeak();
         }
       } else if (e.key === "Escape") {
-        if (isPlaying || isPaused) {
+        if (playStateIsPlaying || playStateIsPaused) {
           e.preventDefault();
-          stop();
+          handleStop();
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isPlaying, isPaused, text, handleSpeak, pause, resume, stop]);
+  }, [playStateIsPlaying, playStateIsPaused, text, handleSpeak, handlePause, handleResume, handleStop]);
 
   const handleSelectHistory = useCallback(
     (selected: string) => {
@@ -398,14 +484,58 @@ export default function Home() {
     [setText],
   );
 
-  const { status: recStatus, toggle: toggleMic, start: startMic } = useRecognition({
+  const { status: recStatus, toggle: toggleMicFree, start: startMicFree, stop: stopMicFree } = useRecognition({
     onTranscript: handleTranscript,
     onFinalTranscript: handleFinalTranscript,
     language,
   });
 
-  const isListening = recStatus === "listening";
-  const micUnsupported = recStatus === "unsupported";
+  // Premium dictation only emits final transcripts (Whisper has no interim
+  // results) — feed them through the same chunk handler so auto-copy /
+  // webhook firing / postMessage all keep working.
+  const handleAiFinal = useCallback(
+    (chunk: string) => {
+      handleTranscript(chunk, true);
+      handleFinalTranscript(chunk);
+    },
+    [handleTranscript, handleFinalTranscript],
+  );
+
+  const aiRec = useAiRecognition({
+    onFinalTranscript: handleAiFinal,
+    language,
+    onError: (msg) => showToast("err", msg),
+  });
+
+  // Pick which engine drives the mic. Free engine is used unless the user
+  // has explicitly opted into premium dictation AND the browser supports
+  // MediaRecorder.
+  const usePremiumMic = aiDictation && aiRec.status !== "unsupported";
+  const recStatusActive = usePremiumMic ? aiRec.status : recStatus;
+  const isListening = recStatusActive === "listening";
+  // Mic is "unsupported" only when *both* engines are unavailable. Premium
+  // mode covers Firefox/Safari, so as long as MediaRecorder works the UI
+  // should show the dictate button.
+  const micUnsupported =
+    recStatus === "unsupported" && aiRec.status === "unsupported";
+
+  const toggleMic = useCallback(() => {
+    if (usePremiumMic) aiRec.toggle();
+    else toggleMicFree();
+  }, [usePremiumMic, aiRec, toggleMicFree]);
+
+  const startMic = useCallback(() => {
+    if (usePremiumMic) aiRec.start();
+    else startMicFree();
+  }, [usePremiumMic, aiRec, startMicFree]);
+
+  // Stop the *other* engine when the user flips the dictation toggle so we
+  // never have two recorders contending for the mic.
+  useEffect(() => {
+    if (usePremiumMic) stopMicFree();
+    else aiRec.stop();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [usePremiumMic]);
 
   // Start the subtitle-timing session when dictation begins; freeze on stop.
   useEffect(() => {
@@ -578,16 +708,63 @@ export default function Home() {
               Free browser text-to-speech &amp; speech-to-text
             </p>
           </div>
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-            className="rounded-full"
-            data-testid="button-theme-toggle"
-          >
-            {theme === "dark" ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
-          </Button>
+          <div className="flex items-center gap-2">
+            {(aiVoice || (aiDictation && aiRec.status !== "unsupported")) && (
+              <div
+                className="hidden sm:flex items-center gap-1.5 text-xs font-mono px-3 py-1.5 rounded-full bg-primary/10 text-primary"
+                data-testid="badge-ai-active"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>
+                  {aiVoice && aiDictation
+                    ? "AI voice + dictation"
+                    : aiVoice
+                    ? "AI voice"
+                    : "AI dictation"}
+                </span>
+              </div>
+            )}
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+              className="rounded-full"
+              data-testid="button-theme-toggle"
+            >
+              {theme === "dark" ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
+            </Button>
+          </div>
         </header>
+
+        {/* CTA shown when a premium toggle is on but the OpenAI integration
+            is not provisioned on the server. */}
+        {(aiVoice || aiDictation) && aiAvailable === false && (
+          <div
+            className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm flex items-start gap-3"
+            data-testid="banner-ai-missing"
+          >
+            <Sparkles className="w-4 h-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
+            <div className="space-y-1.5 flex-1 min-w-0">
+              <p className="font-semibold">
+                Premium AI is enabled, but the OpenAI integration isn't set up on this server.
+              </p>
+              <p className="text-muted-foreground">
+                Add the OpenAI integration in the Replit sidebar (Tools → Integrations → OpenAI), then refresh this page. Until then, premium Play and high-accuracy dictation will fail.
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setAiVoice(false);
+                setAiDictation(false);
+              }}
+              data-testid="button-disable-premium"
+            >
+              Use free
+            </Button>
+          </div>
+        )}
 
         <ReaderMode
           onLoad={handleReaderLoad}
@@ -614,6 +791,21 @@ export default function Home() {
                     ))}
                   </SelectContent>
                 </Select>
+              )}
+              {/* High-accuracy dictation toggle */}
+              {!micUnsupported && aiRec.status !== "unsupported" && (
+                <div
+                  className="flex items-center gap-2 text-xs text-muted-foreground"
+                  title="Use OpenAI Whisper for accurate transcription — works in Firefox & Safari"
+                >
+                  <Sparkles className="w-3 h-3 text-primary" />
+                  <span>High-accuracy</span>
+                  <Switch
+                    checked={aiDictation}
+                    onCheckedChange={setAiDictation}
+                    data-testid="switch-ai-dictation"
+                  />
+                </div>
               )}
               {/* Auto-copy toggle */}
               {!micUnsupported && (
@@ -750,31 +942,49 @@ export default function Home() {
           </div>
 
           <div className="flex items-center justify-center gap-4">
-            {isPlaying ? (
-              <Button size="lg" onClick={pause}
+            {playStateIsPlaying ? (
+              <Button size="lg" onClick={handlePause}
                 className="h-16 w-16 rounded-full shadow-lg shadow-primary/20 hover:scale-105 transition-transform"
                 data-testid="button-pause">
                 <Pause className="w-8 h-8 fill-current" />
               </Button>
             ) : (
-              <Button size="lg" onClick={isPaused ? resume : handleSpeak}
-                disabled={!text.trim()}
+              <Button size="lg"
+                onClick={playStateIsPaused ? handleResume : handleSpeak}
+                disabled={!text.trim() || playStateIsLoading}
                 className={`h-16 w-16 rounded-full shadow-lg transition-all ${
-                  text.trim() ? "shadow-primary/20 hover:scale-105" : "opacity-50"
+                  text.trim() && !playStateIsLoading ? "shadow-primary/20 hover:scale-105" : "opacity-50"
                 }`}
                 data-testid="button-play">
-                <Play className="w-8 h-8 fill-current ml-1" />
+                {playStateIsLoading ? (
+                  <Loader2 className="w-8 h-8 animate-spin" />
+                ) : (
+                  <Play className="w-8 h-8 fill-current ml-1" />
+                )}
               </Button>
             )}
-            <Button variant="secondary" size="lg" onClick={stop}
-              disabled={!isPlaying && !isPaused}
+            <Button variant="secondary" size="lg" onClick={handleStop}
+              disabled={!playStateIsPlaying && !playStateIsPaused}
               className="h-14 w-14 rounded-full"
               data-testid="button-stop">
               <Square className="w-5 h-5 fill-current" />
             </Button>
+            {aiVoice && aiSpeech.audioUrl && (
+              <Button
+                variant="outline"
+                size="lg"
+                onClick={handleDownloadMp3}
+                className="h-14 rounded-full gap-2 px-5"
+                data-testid="button-download-mp3"
+                title="Download the rendered audio as MP3"
+              >
+                <Download className="w-4 h-4" />
+                <span className="text-sm font-medium">MP3</span>
+              </Button>
+            )}
           </div>
 
-          {(isPlaying || isPaused) && spokenText && (
+          {!aiVoice && (isPlaying || isPaused) && spokenText && (
             <ReadingHighlighter
               text={spokenText}
               currentCharIndex={currentCharIndex}
@@ -782,25 +992,72 @@ export default function Home() {
             />
           )}
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-8 pt-4 border-t">
+          <div className="flex items-start justify-between gap-3 pt-4 border-t flex-wrap">
+            <label
+              className="flex items-start gap-3 cursor-pointer flex-1 min-w-[260px]"
+              data-testid="label-ai-voice-toggle"
+            >
+              <Switch
+                checked={aiVoice}
+                onCheckedChange={setAiVoice}
+                data-testid="switch-ai-voice"
+                className="mt-0.5"
+              />
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-2 text-sm font-medium">
+                  <Sparkles className="w-3.5 h-3.5 text-primary" />
+                  Premium voices (AI)
+                </div>
+                <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
+                  Natural-sounding OpenAI voices, MP3 download, and consistent quality across browsers. Uses your Replit AI credits.
+                </p>
+              </div>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
             <div className="space-y-3">
-              <label className="text-sm font-semibold tracking-wide uppercase text-muted-foreground">Voice</label>
-              <Select value={selectedVoice?.name}
-                onValueChange={(val) => { const v = voices.find(v => v.name === val); if (v) setVoice(v); }}>
-                <SelectTrigger className="h-12 rounded-xl bg-background" data-testid="select-voice">
-                  <SelectValue placeholder="Select a voice" />
-                </SelectTrigger>
-                <SelectContent>
-                  {voices.map((voice) => (
-                    <SelectItem key={voice.name} value={voice.name}>
-                      <span className="flex items-center gap-2">
-                        <span>{voice.name}</span>
-                        <span className="text-xs text-muted-foreground">{voice.lang}</span>
-                      </span>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <label className="text-sm font-semibold tracking-wide uppercase text-muted-foreground flex items-center gap-1.5">
+                Voice
+                {aiVoice && (
+                  <Sparkles className="w-3 h-3 text-primary" />
+                )}
+              </label>
+              {aiVoice ? (
+                <Select value={aiVoiceName}
+                  onValueChange={(val) => setAiVoiceName(val as AiVoice)}>
+                  <SelectTrigger className="h-12 rounded-xl bg-background" data-testid="select-ai-voice">
+                    <SelectValue placeholder="Select a voice" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {AI_VOICES.map((v) => (
+                      <SelectItem key={v.id} value={v.id}>
+                        <span className="flex items-center gap-2">
+                          <span className="capitalize">{v.id}</span>
+                          <span className="text-xs text-muted-foreground">— {v.label.split("—")[1]?.trim() || ""}</span>
+                        </span>
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : (
+                <Select value={selectedVoice?.name}
+                  onValueChange={(val) => { const v = voices.find(v => v.name === val); if (v) setVoice(v); }}>
+                  <SelectTrigger className="h-12 rounded-xl bg-background" data-testid="select-voice">
+                    <SelectValue placeholder="Select a voice" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {voices.map((voice) => (
+                      <SelectItem key={voice.name} value={voice.name}>
+                        <span className="flex items-center gap-2">
+                          <span>{voice.name}</span>
+                          <span className="text-xs text-muted-foreground">{voice.lang}</span>
+                        </span>
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
             </div>
             <div className="space-y-6">
               <div className="space-y-3">
@@ -907,6 +1164,9 @@ export default function Home() {
                 <TabsTrigger value="tts" className="flex-1">Text to Speech</TabsTrigger>
                 <TabsTrigger value="reader" className="flex-1">Reader Mode</TabsTrigger>
                 <TabsTrigger value="stt" className="flex-1">Speech to Text</TabsTrigger>
+                <TabsTrigger value="premium" className="flex-1 gap-1.5" data-testid="tab-premium">
+                  <Sparkles className="w-3 h-3" /> Premium
+                </TabsTrigger>
                 <TabsTrigger value="js" className="flex-1">JavaScript</TabsTrigger>
               </TabsList>
 
@@ -1021,6 +1281,60 @@ export default function Home() {
                     </tbody>
                   </table>
                 </div>
+              </TabsContent>
+
+              {/* Premium tab */}
+              <TabsContent value="premium" className="space-y-4 mt-4">
+                <p className="text-sm text-muted-foreground">
+                  Premium mode upgrades both engines using OpenAI via Replit AI integrations — no API key handling on your side. Toggles persist in localStorage and stay opt-in; the free Web Speech tier remains the default.
+                </p>
+                <div className="space-y-3">
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Setup</div>
+                  <p className="text-sm">
+                    Premium endpoints rely on the OpenAI integration being provisioned on this server (<code className="bg-muted px-1 rounded">AI_INTEGRATIONS_OPENAI_BASE_URL</code> and <code className="bg-muted px-1 rounded">AI_INTEGRATIONS_OPENAI_API_KEY</code>). When the integration is missing the toggles still appear, but Play and Dictate will surface a clear error and you should add the OpenAI integration to the project.
+                  </p>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Voices</div>
+                  <p className="text-sm">
+                    Six OpenAI voices: <code className="bg-muted px-1 rounded">alloy</code>, <code className="bg-muted px-1 rounded">echo</code>, <code className="bg-muted px-1 rounded">fable</code>, <code className="bg-muted px-1 rounded">onyx</code>, <code className="bg-muted px-1 rounded">nova</code>, <code className="bg-muted px-1 rounded">shimmer</code>. Speed is applied client-side via <code className="bg-muted px-1 rounded">audio.playbackRate</code> so the saved MP3 always plays at 1×.
+                  </p>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">MP3 export</div>
+                  <p className="text-sm">
+                    After playing once in premium mode, the <strong>MP3</strong> button next to Play downloads the rendered audio. Filename: <code className="bg-muted px-1 rounded">speakit-{aiVoiceName}-&lt;timestamp&gt;.mp3</code>.
+                  </p>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">High-accuracy dictation</div>
+                  <p className="text-sm">
+                    Drives <code className="bg-muted px-1 rounded">MediaRecorder</code> in 5-second chunks and sends each chunk to Whisper (<code className="bg-muted px-1 rounded">gpt-4o-mini-transcribe</code>). Works in <strong>Firefox &amp; Safari</strong> where the Web Speech API is unreliable.
+                  </p>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">curl — Text to MP3</div>
+                  <CodeBlock>{`curl -X POST ${origin}/api/tts \\
+  -H "Content-Type: application/json" \\
+  -H "X-Speakit-Client: 1" \\
+  -d '{"text": "Hello world", "voice": "nova"}' \\
+  --output speech.mp3`}</CodeBlock>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">curl — Whisper transcribe (multipart)</div>
+                  <CodeBlock>{`curl -X POST '${origin}/api/stt?language=en' \\
+  -H "X-Speakit-Client: 1" \\
+  -F "file=@recording.webm;type=audio/webm"
+# → { "text": "...", "language": "english" }`}</CodeBlock>
+                </div>
+                <div className="rounded-xl border overflow-hidden text-sm mt-2">
+                  <table className="w-full">
+                    <thead className="bg-muted">
+                      <tr>
+                        <th className="px-4 py-2.5 text-left font-medium">Endpoint</th>
+                        <th className="px-4 py-2.5 text-left font-medium">Model</th>
+                        <th className="px-4 py-2.5 text-left font-medium">Limits</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y">
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">POST /api/tts</td><td className="px-4 py-2.5 text-muted-foreground font-mono">gpt-audio</td><td className="px-4 py-2.5">8000 chars per call · billed per audio output token</td></tr>
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">POST /api/stt</td><td className="px-4 py-2.5 text-muted-foreground font-mono">gpt-4o-mini-transcribe</td><td className="px-4 py-2.5">25 MB per chunk · billed per audio input minute</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Costs flow through your Replit AI credits — see your Replit billing dashboard for current per-minute / per-token rates.
+                </p>
               </TabsContent>
 
               {/* JS API tab */}

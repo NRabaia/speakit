@@ -1,0 +1,252 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+type RecognitionStatus = "idle" | "listening" | "unsupported";
+
+interface UseAiRecognitionOptions {
+  onFinalTranscript: (text: string) => void;
+  language?: string;
+  chunkMs?: number;
+  onError?: (msg: string) => void;
+}
+
+// Map a BCP-47 like "en-US" to the ISO-639-1 hint Whisper expects.
+function toIso639(lang?: string): string | undefined {
+  if (!lang) return undefined;
+  const base = lang.split("-")[0];
+  return base.length === 2 ? base : undefined;
+}
+
+function pickMimeType(): string {
+  if (typeof MediaRecorder === "undefined") return "";
+  // Try formats in priority order: webm/opus is best for Chrome/Firefox,
+  // mp4 is what Safari produces, ogg is a last-resort.
+  const candidates = [
+    "audio/webm;codecs=opus",
+    "audio/webm",
+    "audio/mp4",
+    "audio/ogg;codecs=opus",
+    "audio/ogg",
+  ];
+  for (const c of candidates) {
+    if (MediaRecorder.isTypeSupported(c)) return c;
+  }
+  return "";
+}
+
+// Premium dictation hook: drives MediaRecorder, slices the stream into
+// ~5s chunks, posts each chunk to /api/stt and emits the final transcript.
+// Works on any browser with MediaRecorder support (Chrome, Firefox, Safari).
+export function useAiRecognition({
+  onFinalTranscript,
+  language,
+  chunkMs = 5000,
+  onError,
+}: UseAiRecognitionOptions) {
+  const [status, setStatus] = useState<RecognitionStatus>(() =>
+    typeof MediaRecorder !== "undefined" &&
+    typeof navigator !== "undefined" &&
+    !!navigator.mediaDevices?.getUserMedia
+      ? "idle"
+      : "unsupported",
+  );
+
+  const wantListeningRef = useRef(false);
+  const streamRef = useRef<MediaStream | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const mimeRef = useRef<string>("");
+  const cycleTimerRef = useRef<number | null>(null);
+  const onFinalRef = useRef(onFinalTranscript);
+  const onErrorRef = useRef(onError);
+  const langRef = useRef(language);
+  // Sequence numbers + a pending-results buffer so transcripts always emit in
+  // recording order, even if Whisper responses come back out of order.
+  const nextChunkIdRef = useRef(0);
+  const nextEmitIdRef = useRef(0);
+  const pendingResultsRef = useRef<Map<number, string>>(new Map());
+
+  useEffect(() => {
+    onFinalRef.current = onFinalTranscript;
+  }, [onFinalTranscript]);
+  useEffect(() => {
+    onErrorRef.current = onError;
+  }, [onError]);
+  useEffect(() => {
+    langRef.current = language;
+  }, [language]);
+
+  // Drain any chunks whose predecessor has already emitted, so the visible
+  // transcript appends in strict recording order regardless of upload order.
+  const drainEmitQueue = useCallback(() => {
+    const pending = pendingResultsRef.current;
+    while (pending.has(nextEmitIdRef.current)) {
+      const text = pending.get(nextEmitIdRef.current)!;
+      pending.delete(nextEmitIdRef.current);
+      nextEmitIdRef.current += 1;
+      if (text) onFinalRef.current(text);
+    }
+  }, []);
+
+  // Upload one chunk as multipart/form-data. Each chunk gets a monotonically
+  // increasing id assigned at recording time; results are buffered and
+  // released in order so an out-of-order Whisper response can't corrupt the
+  // transcript.
+  const uploadChunk = useCallback(
+    async (blob: Blob) => {
+      const id = nextChunkIdRef.current++;
+      // Filter silence/clicks AFTER taking an id so the queue stays contiguous.
+      if (blob.size < 800) {
+        pendingResultsRef.current.set(id, "");
+        drainEmitQueue();
+        return;
+      }
+      const iso = toIso639(langRef.current);
+      const url = iso ? `/api/stt?language=${iso}` : "/api/stt";
+      const ext = (blob.type.split("/")[1] || "webm").split(";")[0];
+      const fd = new FormData();
+      fd.set("file", blob, `chunk-${id}.${ext}`);
+      if (iso) fd.set("language", iso);
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "X-Speakit-Client": "1" },
+          body: fd,
+        });
+        if (!res.ok) {
+          let msg = `Dictation failed (${res.status})`;
+          if (res.status === 503) {
+            msg =
+              "Premium dictation unavailable — the OpenAI integration is not configured.";
+          } else {
+            try {
+              const data = await res.json();
+              if (data?.error) msg = String(data.error);
+            } catch {}
+          }
+          onErrorRef.current?.(msg);
+          // Skip this slot so subsequent chunks can still emit.
+          pendingResultsRef.current.set(id, "");
+          drainEmitQueue();
+          return;
+        }
+        const data = (await res.json()) as { text?: string };
+        const text = (data.text || "").trim();
+        pendingResultsRef.current.set(id, text);
+        drainEmitQueue();
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error ? err.message : "Dictation upload failed";
+        onErrorRef.current?.(msg);
+        pendingResultsRef.current.set(id, "");
+        drainEmitQueue();
+      }
+    },
+    [drainEmitQueue],
+  );
+
+  // Clean up timers, recorder, and tracks. Safe to call multiple times.
+  const teardown = useCallback(() => {
+    if (cycleTimerRef.current !== null) {
+      window.clearInterval(cycleTimerRef.current);
+      cycleTimerRef.current = null;
+    }
+    try {
+      recorderRef.current?.stop();
+    } catch {}
+    recorderRef.current = null;
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
+    chunksRef.current = [];
+  }, []);
+
+  const start = useCallback(async () => {
+    if (wantListeningRef.current || status === "unsupported") return;
+    wantListeningRef.current = true;
+    // Reset chunk-ordering state so a new dictation session starts clean.
+    nextChunkIdRef.current = 0;
+    nextEmitIdRef.current = 0;
+    pendingResultsRef.current.clear();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      streamRef.current = stream;
+      const mime = pickMimeType();
+      mimeRef.current = mime;
+
+      // Spawn a fresh recorder per cycle so each chunk is a self-contained
+      // file (with proper container headers) that Whisper can decode.
+      const spawnRecorder = () => {
+        if (!streamRef.current || !wantListeningRef.current) return;
+        const rec = mime
+          ? new MediaRecorder(streamRef.current, { mimeType: mime })
+          : new MediaRecorder(streamRef.current);
+        recorderRef.current = rec;
+        chunksRef.current = [];
+        rec.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) chunksRef.current.push(e.data);
+        };
+        rec.onstop = () => {
+          const parts = chunksRef.current;
+          chunksRef.current = [];
+          if (parts.length === 0) return;
+          const type = parts[0].type || mime || "audio/webm";
+          const blob = new Blob(parts, { type });
+          uploadChunk(blob);
+        };
+        rec.onerror = () => {
+          onErrorRef.current?.("Recorder error — stopping dictation");
+          wantListeningRef.current = false;
+          teardown();
+          setStatus("idle");
+        };
+        rec.start();
+      };
+
+      spawnRecorder();
+      setStatus("listening");
+
+      // Every chunkMs, stop the current recorder (which fires onstop → upload)
+      // and immediately spawn a new one. This keeps perceived latency under
+      // the chunk size while staying compatible with browsers that don't
+      // honour MediaRecorder.start(timeslice) semantics correctly.
+      cycleTimerRef.current = window.setInterval(() => {
+        if (!wantListeningRef.current) return;
+        try {
+          recorderRef.current?.stop();
+        } catch {}
+        // Defer the respawn slightly so onstop fires first.
+        window.setTimeout(() => {
+          if (wantListeningRef.current) spawnRecorder();
+        }, 50);
+      }, chunkMs);
+    } catch (err: unknown) {
+      wantListeningRef.current = false;
+      teardown();
+      setStatus("idle");
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Microphone access denied or unavailable";
+      onErrorRef.current?.(msg);
+    }
+  }, [status, chunkMs, uploadChunk, teardown]);
+
+  const stop = useCallback(() => {
+    wantListeningRef.current = false;
+    teardown();
+    setStatus("idle");
+  }, [teardown]);
+
+  const toggle = useCallback(() => {
+    if (status === "listening") stop();
+    else start();
+  }, [status, start, stop]);
+
+  useEffect(() => {
+    return () => {
+      wantListeningRef.current = false;
+      teardown();
+    };
+  }, [teardown]);
+
+  return { status, start, stop, toggle };
+}

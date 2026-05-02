@@ -1,6 +1,17 @@
-import { Router, type IRouter } from "express";
+import { Router, type IRouter, json as expressJson } from "express";
+import Busboy from "busboy";
 
 const router: IRouter = Router();
+
+const TTS_VOICES = new Set([
+  "alloy",
+  "echo",
+  "fable",
+  "onyx",
+  "nova",
+  "shimmer",
+]);
+const STT_MAX_BYTES = 25 * 1024 * 1024; // 25MB — OpenAI's per-request cap
 
 const BASE_URL = process.env["AI_INTEGRATIONS_OPENAI_BASE_URL"];
 const API_KEY = process.env["AI_INTEGRATIONS_OPENAI_API_KEY"];
@@ -27,21 +38,32 @@ interface ChatMessage {
 }
 
 const RATE_WINDOW_MS = 60_000;
-const RATE_MAX_REQUESTS = 10;
 const MAX_HISTORY_MESSAGES = 20;
-const ipHits = new Map<string, number[]>();
 
-function rateLimit(ip: string): boolean {
+// Per-endpoint rate limits. STT must be much higher than chat/tts because the
+// premium dictation hook posts a new ~5s chunk continuously, which at 10 rpm
+// would exhaust the bucket after ~50s of speech. We give it 60 rpm — one
+// chunk per second — which is a comfortable margin even with shorter chunks.
+const RATE_LIMITS: Record<string, number> = {
+  chat: 10,
+  tts: 10,
+  stt: 60,
+};
+const ipHits = new Map<string, number[]>(); // key: `${endpoint}:${ip}`
+
+function rateLimit(endpoint: string, ip: string): boolean {
+  const key = `${endpoint}:${ip}`;
+  const limit = RATE_LIMITS[endpoint] ?? 10;
   const now = Date.now();
-  const arr = (ipHits.get(ip) || []).filter((t) => now - t < RATE_WINDOW_MS);
-  if (arr.length >= RATE_MAX_REQUESTS) {
-    ipHits.set(ip, arr);
+  const arr = (ipHits.get(key) || []).filter((t) => now - t < RATE_WINDOW_MS);
+  if (arr.length >= limit) {
+    ipHits.set(key, arr);
     return false;
   }
   arr.push(now);
-  ipHits.set(ip, arr);
+  ipHits.set(key, arr);
   if (ipHits.size > 5000) {
-    // crude eviction
+    // crude eviction — drop the oldest half
     for (const k of ipHits.keys()) {
       ipHits.delete(k);
       if (ipHits.size <= 2500) break;
@@ -97,7 +119,7 @@ router.post("/openai/chat", async (req, res) => {
   }
 
   const ip = req.ip || req.socket.remoteAddress || "unknown";
-  if (!rateLimit(ip)) {
+  if (!rateLimit("chat", ip)) {
     return res
       .status(429)
       .json({ error: "Rate limit exceeded. Try again in a minute." });
@@ -173,12 +195,263 @@ router.post("/openai/chat", async (req, res) => {
   }
 });
 
-// Note: server-side MP3 TTS export (Task #6) intentionally omitted.
-// The Replit OpenAI integration proxy does not expose the speech API
-// (only chat-completions and audio transcriptions). Browser
-// SpeechSynthesis also does not expose raw audio data, so MP3 export of
-// arbitrary text is not possible without a separate paid TTS service
-// (e.g. ElevenLabs). To enable MP3 export, add ElevenLabs integration
-// and wire a /tts/mp3 endpoint that proxies to it.
+// Shared gate used by the premium TTS/STT endpoints. Returns a status code
+// + message tuple when the request must be refused, or null on success.
+function gateRequest(
+  req: {
+    get: (h: string) => string | undefined;
+    ip?: string;
+    socket: { remoteAddress?: string };
+  },
+  endpoint: "tts" | "stt",
+): { status: number; error: string } | null {
+  if (!PROXY_ENABLED) {
+    return { status: 503, error: "AI proxy is disabled on this server" };
+  }
+  if (!isAllowedOrigin(req)) {
+    return { status: 403, error: "Origin not allowed" };
+  }
+  if (req.get("x-speakit-client") !== "1") {
+    return { status: 403, error: "Missing required client header" };
+  }
+  const ip = req.ip || req.socket.remoteAddress || "unknown";
+  if (!rateLimit(endpoint, ip)) {
+    return {
+      status: 429,
+      error: "Rate limit exceeded. Try again in a minute.",
+    };
+  }
+  return null;
+}
+
+// POST /api/tts — Premium text-to-speech via OpenAI.
+// Body: { text, voice }. Returns audio/mpeg (MP3) bytes.
+//
+// Implementation note: the Replit AI integrations proxy explicitly does NOT
+// expose `/audio/speech` — calling it returns
+//   400 { code: "INVALID_ENDPOINT", message: "Endpoint: 'POST /audio/speech'
+//   is not supported." }
+// — so we synthesize via `gpt-audio` chat completions with audio modality,
+// which is the only TTS surface the proxy makes available. We also can't
+// stream MP3: the proxy refuses `stream:true` with `audio.format:"mp3"`
+// ("Supported values are: 'pcm16'") and we don't ship an ffmpeg transcoder
+// for PCM16→MP3, so the response is buffered. Speed is applied client-side
+// via <audio>.playbackRate so the rendered MP3 always plays at 1×.
+router.post(
+  "/tts",
+  expressJson({ limit: "256kb" }),
+  async (req, res) => {
+    const gate = gateRequest(req, "tts");
+    if (gate) return res.status(gate.status).json({ error: gate.error });
+
+    const text: unknown = req.body?.text;
+    const voiceRaw: unknown = req.body?.voice;
+    if (typeof text !== "string" || !text.trim()) {
+      return res.status(400).json({ error: "Missing 'text' string in body" });
+    }
+    if (text.length > 8000) {
+      return res
+        .status(413)
+        .json({ error: "Text too long (max 8000 characters)" });
+    }
+    const voice =
+      typeof voiceRaw === "string" && TTS_VOICES.has(voiceRaw)
+        ? voiceRaw
+        : "alloy";
+
+    try {
+      const upstream = await fetch(`${BASE_URL}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${API_KEY}`,
+        },
+        body: JSON.stringify({
+          model: "gpt-audio",
+          modalities: ["text", "audio"],
+          audio: { voice, format: "mp3" },
+          messages: [
+            {
+              role: "system",
+              content:
+                "You are a text-to-speech engine. Read the user's text aloud verbatim. Do not add commentary, greetings, or any extra words.",
+            },
+            { role: "user", content: text },
+          ],
+        }),
+      });
+
+      if (!upstream.ok) {
+        const errText = await upstream.text();
+        return res.status(502).json({
+          error: `Upstream ${upstream.status}: ${errText.slice(0, 200)}`,
+        });
+      }
+
+      const data = (await upstream.json()) as {
+        choices?: Array<{
+          message?: { audio?: { data?: string } };
+        }>;
+      };
+      const b64 = data.choices?.[0]?.message?.audio?.data;
+      if (!b64) {
+        return res
+          .status(502)
+          .json({ error: "Upstream returned no audio data" });
+      }
+      const buf = Buffer.from(b64, "base64");
+      res.setHeader("Content-Type", "audio/mpeg");
+      res.setHeader("Content-Length", String(buf.length));
+      res.setHeader("Cache-Control", "no-store");
+      return res.end(buf);
+    } catch (err: unknown) {
+      const e = err as { message?: string };
+      return res
+        .status(502)
+        .json({ error: e?.message || "TTS request failed" });
+    }
+  },
+);
+
+// Parse a single-file multipart upload with busboy. Returns the file buffer,
+// its declared filename and mime, plus any text fields. Rejects oversize uploads
+// with a 413-friendly error.
+interface ParsedUpload {
+  buffer: Buffer;
+  filename: string;
+  mimeType: string;
+  fields: Record<string, string>;
+}
+function parseSingleUpload(
+  req: import("express").Request,
+  fieldName: string,
+  maxBytes: number,
+): Promise<ParsedUpload> {
+  return new Promise((resolve, reject) => {
+    const headers = req.headers;
+    const ct = headers["content-type"];
+    if (!ct || !ct.toLowerCase().includes("multipart/form-data")) {
+      reject(Object.assign(new Error("Expected multipart/form-data"), { code: 415 }));
+      return;
+    }
+    let bb: import("busboy").Busboy;
+    try {
+      bb = Busboy({ headers, limits: { fileSize: maxBytes, files: 1, fields: 8 } });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const fields: Record<string, string> = {};
+    let result: ParsedUpload | null = null;
+    let fileSeen = false;
+    let aborted = false;
+    const fail = (err: Error & { code?: number }) => {
+      if (aborted) return;
+      aborted = true;
+      try { req.unpipe(bb); } catch {}
+      reject(err);
+    };
+    bb.on("field", (name, val) => {
+      if (typeof val === "string" && val.length <= 256) fields[name] = val;
+    });
+    bb.on("file", (name, stream, info) => {
+      if (name !== fieldName) {
+        stream.resume();
+        return;
+      }
+      fileSeen = true;
+      const chunks: Buffer[] = [];
+      let total = 0;
+      stream.on("data", (c: Buffer) => {
+        total += c.length;
+        if (total > maxBytes) {
+          stream.resume();
+          fail(Object.assign(new Error("Audio too large"), { code: 413 }));
+          return;
+        }
+        chunks.push(c);
+      });
+      stream.on("limit", () => {
+        fail(Object.assign(new Error("Audio too large"), { code: 413 }));
+      });
+      stream.on("end", () => {
+        if (aborted) return;
+        result = {
+          buffer: Buffer.concat(chunks),
+          filename: info.filename || "audio.webm",
+          mimeType: info.mimeType || "audio/webm",
+          fields,
+        };
+      });
+      stream.on("error", (err: Error) => fail(err));
+    });
+    bb.on("error", (err: unknown) => fail(err as Error));
+    bb.on("close", () => {
+      if (aborted) return;
+      if (!fileSeen || !result) {
+        reject(Object.assign(new Error(`Missing '${fieldName}' file part`), { code: 400 }));
+        return;
+      }
+      resolve(result);
+    });
+    req.pipe(bb);
+  });
+}
+
+// POST /api/stt — Whisper-grade speech-to-text via gpt-4o-mini-transcribe.
+// Request: multipart/form-data with a `file` part (audio/webm, mp4, wav, ogg,
+// mpeg). Optional fields: `language` (ISO-639-1 hint), or pass it as the
+// `?language=` query string. Returns { text, language }.
+router.post("/stt", async (req, res) => {
+  const gate = gateRequest(req, "stt");
+  if (gate) return res.status(gate.status).json({ error: gate.error });
+
+  let upload: ParsedUpload;
+  try {
+    upload = await parseSingleUpload(req, "file", STT_MAX_BYTES);
+  } catch (err: unknown) {
+    const e = err as { message?: string; code?: number };
+    return res.status(e.code || 400).json({ error: e.message || "Bad upload" });
+  }
+  if (upload.buffer.length === 0) {
+    return res.status(400).json({ error: "Empty audio file" });
+  }
+
+  const langHint =
+    (typeof req.query["language"] === "string" && req.query["language"]) ||
+    upload.fields["language"] ||
+    "";
+
+  try {
+    // Forward to OpenAI as standard multipart. Buffer→Uint8Array copy keeps
+    // the File constructor happy under TS's strict ArrayBuffer narrowing.
+    const bytes = new Uint8Array(upload.buffer.byteLength);
+    bytes.set(upload.buffer);
+    const fd = new FormData();
+    const file = new File([bytes], upload.filename, { type: upload.mimeType });
+    fd.set("file", file);
+    fd.set("model", "gpt-4o-mini-transcribe");
+    fd.set("response_format", "json");
+    if (langHint && langHint.length <= 8) fd.set("language", langHint);
+
+    const upstream = await fetch(`${BASE_URL}/audio/transcriptions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${API_KEY}` },
+      body: fd,
+    });
+
+    if (!upstream.ok) {
+      const errText = await upstream.text();
+      return res.status(502).json({
+        error: `Upstream ${upstream.status}: ${errText.slice(0, 200)}`,
+      });
+    }
+    const data = (await upstream.json()) as { text?: string; language?: string };
+    return res.json({ text: data.text || "", language: data.language || "" });
+  } catch (err: unknown) {
+    const e = err as { message?: string };
+    return res.status(502).json({ error: e?.message || "STT request failed" });
+  }
+});
 
 export default router;

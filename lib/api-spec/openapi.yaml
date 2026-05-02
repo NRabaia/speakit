@@ -12,6 +12,8 @@ tags:
     description: Health operations
   - name: reader
     description: Reader Mode — server-side article extraction
+  - name: premium
+    description: Premium AI voices and Whisper dictation (OpenAI-backed)
 paths:
   /healthz:
     get:
@@ -71,6 +73,106 @@ paths:
           description: Upstream fetch failed
         "504":
           description: Upstream fetch timed out
+  /tts:
+    post:
+      operationId: premiumTts
+      tags: [premium]
+      summary: Synthesize speech from text (Premium)
+      description: |
+        Generates spoken audio from the supplied text using OpenAI's
+        `gpt-audio` chat-completions audio modality (the `/audio/speech`
+        endpoint is not exposed by the Replit AI integrations proxy).
+        Returns the rendered MP3 bytes inline.
+
+        Requires a custom `X-Speakit-Client: 1` header and an allowed
+        Origin/Referer. Rate-limited to 10 requests / minute / IP.
+      parameters:
+        - in: header
+          name: X-Speakit-Client
+          required: true
+          schema:
+            type: string
+            enum: ["1"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PremiumTtsRequest"
+      responses:
+        "200":
+          description: MP3 audio
+          content:
+            audio/mpeg:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: Missing or invalid text
+        "403":
+          description: Origin not allowed or missing client header
+        "413":
+          description: Text too long (max 8000 characters)
+        "429":
+          description: Rate limit exceeded
+        "502":
+          description: Upstream synthesis failed
+        "503":
+          description: AI proxy disabled on this server
+  /stt:
+    post:
+      operationId: premiumStt
+      tags: [premium]
+      summary: Transcribe audio to text (Premium)
+      description: |
+        Transcribes a single audio file using OpenAI
+        `gpt-4o-mini-transcribe`. Accepts a multipart upload with a
+        `file` part (audio/webm, mp4, wav, ogg, mpeg). Optional
+        `language` field or `?language=` query string supplies an
+        ISO-639-1 hint. Max upload 25 MB.
+
+        Requires a custom `X-Speakit-Client: 1` header and an allowed
+        Origin/Referer. Rate-limited to 10 requests / minute / IP.
+      parameters:
+        - in: header
+          name: X-Speakit-Client
+          required: true
+          schema:
+            type: string
+            enum: ["1"]
+        - in: query
+          name: language
+          required: false
+          schema:
+            type: string
+            maxLength: 8
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/PremiumSttRequest"
+      responses:
+        "200":
+          description: Transcription result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PremiumSttResult"
+        "400":
+          description: Missing or invalid file part
+        "403":
+          description: Origin not allowed or missing client header
+        "413":
+          description: Audio too large (max 25 MB)
+        "415":
+          description: Expected multipart/form-data
+        "429":
+          description: Rate limit exceeded
+        "502":
+          description: Upstream transcription failed
+        "503":
+          description: AI proxy disabled on this server
 components:
   schemas:
     HealthStatus:
@@ -95,6 +197,41 @@ components:
           format: uri
       required:
         - url
+    PremiumTtsRequest:
+      type: object
+      properties:
+        text:
+          type: string
+          maxLength: 8000
+        voice:
+          type: string
+          enum: [alloy, echo, fable, onyx, nova, shimmer]
+          default: alloy
+      required:
+        - text
+    PremiumSttRequest:
+      type: object
+      properties:
+        file:
+          type: string
+          format: binary
+          description: Audio file (audio/webm, audio/mp4, audio/wav, audio/ogg, audio/mpeg)
+        language:
+          type: string
+          maxLength: 8
+          description: Optional ISO-639-1 language hint
+      required:
+        - file
+    PremiumSttResult:
+      type: object
+      properties:
+        text:
+          type: string
+        language:
+          type: string
+      required:
+        - text
+        - language
     ReaderArticle:
       type: object
       properties:
