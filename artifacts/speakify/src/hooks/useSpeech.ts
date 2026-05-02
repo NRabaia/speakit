@@ -5,14 +5,40 @@ export function useSpeech() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
-  const [selectedVoice, setSelectedVoice] = useState<SpeechSynthesisVoice | null>(null);
-  const [rate, setRate] = useState(1);
-  const [pitch, setPitch] = useState(1);
+  const [selectedVoice, setSelectedVoiceState] = useState<SpeechSynthesisVoice | null>(null);
+  const [rate, setRateState] = useState(1);
+  const [pitch, setPitchState] = useState(1);
   const [isSupported, setIsSupported] = useState(true);
 
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
 
-  // Initialization & reading query params
+  // Refs that always reflect the latest values so async callbacks (onvoiceschanged,
+  // autoplay timeout) never read stale state from their initial closure.
+  const selectedVoiceRef = useRef<SpeechSynthesisVoice | null>(null);
+  const rateRef = useRef(1);
+  const pitchRef = useRef(1);
+  const textRef = useRef("");
+
+  const setVoice = useCallback((v: SpeechSynthesisVoice | null) => {
+    selectedVoiceRef.current = v;
+    setSelectedVoiceState(v);
+  }, []);
+
+  const setRate = useCallback((v: number) => {
+    rateRef.current = v;
+    setRateState(v);
+  }, []);
+
+  const setPitch = useCallback((v: number) => {
+    pitchRef.current = v;
+    setPitchState(v);
+  }, []);
+
+  const handleSetText = useCallback((v: string) => {
+    textRef.current = v;
+    setText(v);
+  }, []);
+
   useEffect(() => {
     if (!("speechSynthesis" in window)) {
       setIsSupported(false);
@@ -24,18 +50,22 @@ export function useSpeech() {
     const autoplayParam = params.get("autoplay") === "true";
 
     if (textParam) {
-      setText(textParam);
+      handleSetText(textParam);
     }
 
     const loadVoices = () => {
       const availableVoices = window.speechSynthesis.getVoices();
+      if (availableVoices.length === 0) return;
       setVoices(availableVoices);
-      if (availableVoices.length > 0 && !selectedVoice) {
-        // Try to find a default English voice, or fallback to the first
-        const defaultVoice = availableVoices.find(v => v.lang.startsWith("en") && v.default) 
-          || availableVoices.find(v => v.lang.startsWith("en")) 
-          || availableVoices[0];
-        setSelectedVoice(defaultVoice);
+      // Only set a default voice if the user has not manually chosen one yet.
+      // Reading from the ref (not state) avoids the stale-closure problem where
+      // a late-firing onvoiceschanged would always see selectedVoice === null.
+      if (!selectedVoiceRef.current) {
+        const defaultVoice =
+          availableVoices.find(v => v.lang.startsWith("en") && v.default) ||
+          availableVoices.find(v => v.lang.startsWith("en")) ||
+          availableVoices[0];
+        setVoice(defaultVoice);
       }
     };
 
@@ -43,21 +73,35 @@ export function useSpeech() {
     window.speechSynthesis.onvoiceschanged = loadVoices;
 
     if (textParam && autoplayParam) {
-      // Small delay to let voices load
+      // Delay to let voices load; then honour the current rate/pitch/voice
+      // settings rather than hard-coding defaults in a parallel code path.
       setTimeout(() => {
-        const tempUtterance = new SpeechSynthesisUtterance(textParam);
         const availableVoices = window.speechSynthesis.getVoices();
-        const v = availableVoices.find(v => v.lang.startsWith("en") && v.default) 
-          || availableVoices.find(v => v.lang.startsWith("en")) 
-          || availableVoices[0];
-        if (v) tempUtterance.voice = v;
-        window.speechSynthesis.speak(tempUtterance);
-        setIsPlaying(true);
-        
-        tempUtterance.onend = () => {
+        const voice =
+          selectedVoiceRef.current ||
+          availableVoices.find(v => v.lang.startsWith("en") && v.default) ||
+          availableVoices.find(v => v.lang.startsWith("en")) ||
+          availableVoices[0];
+
+        const utterance = new SpeechSynthesisUtterance(textParam);
+        if (voice) utterance.voice = voice;
+        utterance.rate = rateRef.current;
+        utterance.pitch = pitchRef.current;
+
+        utterance.onend = () => {
           setIsPlaying(false);
           setIsPaused(false);
         };
+        utterance.onerror = (e) => {
+          if (e.error !== "canceled") {
+            setIsPlaying(false);
+            setIsPaused(false);
+          }
+        };
+
+        utteranceRef.current = utterance;
+        window.speechSynthesis.speak(utterance);
+        setIsPlaying(true);
       }, 500);
     }
 
@@ -72,23 +116,25 @@ export function useSpeech() {
     setIsPaused(false);
   }, []);
 
+  // speak() reads all values from refs so it never becomes stale regardless of
+  // when or how often rate/pitch/voice/text state updates.
   const speak = useCallback(() => {
-    if (!text.trim()) return;
-    
+    const currentText = textRef.current;
+    if (!currentText.trim()) return;
+
     stop();
 
-    const utterance = new SpeechSynthesisUtterance(text);
-    if (selectedVoice) utterance.voice = selectedVoice;
-    utterance.rate = rate;
-    utterance.pitch = pitch;
+    const utterance = new SpeechSynthesisUtterance(currentText);
+    if (selectedVoiceRef.current) utterance.voice = selectedVoiceRef.current;
+    utterance.rate = rateRef.current;
+    utterance.pitch = pitchRef.current;
 
     utterance.onend = () => {
       setIsPlaying(false);
       setIsPaused(false);
     };
-
     utterance.onerror = (e) => {
-      if (e.error !== 'canceled') {
+      if (e.error !== "canceled") {
         setIsPlaying(false);
         setIsPaused(false);
       }
@@ -98,7 +144,7 @@ export function useSpeech() {
     window.speechSynthesis.speak(utterance);
     setIsPlaying(true);
     setIsPaused(false);
-  }, [text, selectedVoice, rate, pitch, stop]);
+  }, [stop]);
 
   const pause = useCallback(() => {
     window.speechSynthesis.pause();
@@ -114,12 +160,12 @@ export function useSpeech() {
 
   return {
     text,
-    setText,
+    setText: handleSetText,
     isPlaying,
     isPaused,
     voices,
     selectedVoice,
-    setVoice: setSelectedVoice,
+    setVoice,
     rate,
     setRate,
     pitch,
