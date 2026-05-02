@@ -1,0 +1,685 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "wouter";
+import {
+  ArrowLeft,
+  Bot,
+  Check,
+  Copy,
+  Download,
+  Loader2,
+  Mic,
+  MicOff,
+  Settings,
+  Square,
+  Trash2,
+  User,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { useTheme } from "@/components/ThemeProvider";
+import { Moon, Sun } from "lucide-react";
+import { useConversation, type ChatMessage } from "@/hooks/useConversation";
+import { useRecognition } from "@/hooks/useRecognition";
+import { useSpeech } from "@/hooks/useSpeech";
+
+const STT_LANGUAGES = [
+  { code: "en-US", name: "English (US)" },
+  { code: "en-GB", name: "English (UK)" },
+  { code: "es-ES", name: "Spanish (Spain)" },
+  { code: "fr-FR", name: "French" },
+  { code: "de-DE", name: "German" },
+  { code: "it-IT", name: "Italian" },
+  { code: "pt-BR", name: "Portuguese (Brazil)" },
+  { code: "ja-JP", name: "Japanese" },
+  { code: "ko-KR", name: "Korean" },
+  { code: "zh-CN", name: "Chinese (Simplified)" },
+  { code: "hi-IN", name: "Hindi" },
+];
+
+const SETTINGS_KEY = "speakit:settings:v1";
+const CHAT_AUTOSPEAK_KEY = "speakit:chat:autospeak";
+
+type StoredSettings = {
+  webhookUrl?: string;
+  language?: string;
+};
+
+function readSettings(): StoredSettings {
+  try {
+    return JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
+  } catch {
+    return {};
+  }
+}
+
+function writeSettings(patch: StoredSettings) {
+  try {
+    const cur = readSettings();
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ ...cur, ...patch }),
+    );
+  } catch {}
+}
+
+// Reuse the same response-extraction shape as Home.tsx
+function getStringField(
+  obj: Record<string, unknown>,
+  key: string,
+): string | null {
+  const v = obj[key];
+  return typeof v === "string" ? v : null;
+}
+function extractSpeakableText(body: string): string | null {
+  const trimmed = body.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === "string") return parsed;
+      if (!parsed || typeof parsed !== "object") return null;
+      const obj = parsed as Record<string, unknown>;
+      for (const key of [
+        "text",
+        "response",
+        "message",
+        "reply",
+        "content",
+        "output",
+      ] as const) {
+        const direct = getStringField(obj, key);
+        if (direct) return direct;
+      }
+      const choices = obj["choices"];
+      if (Array.isArray(choices) && choices[0] && typeof choices[0] === "object") {
+        const msg = (choices[0] as Record<string, unknown>)["message"];
+        if (msg && typeof msg === "object") {
+          const c = (msg as Record<string, unknown>)["content"];
+          if (typeof c === "string") return c;
+        }
+      }
+      const content = obj["content"];
+      if (Array.isArray(content)) {
+        const joined = content
+          .map((p) => {
+            if (typeof p === "string") return p;
+            if (p && typeof p === "object") {
+              const t = (p as Record<string, unknown>)["text"];
+              return typeof t === "string" ? t : "";
+            }
+            return "";
+          })
+          .join(" ")
+          .trim();
+        if (joined) return joined;
+      }
+      return null;
+    } catch {
+      // fall through
+    }
+  }
+  return trimmed;
+}
+
+function downloadBlob(content: string, filename: string, mime: string) {
+  const blob = new Blob([content], { type: `${mime};charset=utf-8` });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+type Status = "idle" | "listening" | "thinking" | "speaking";
+
+export default function Chat() {
+  const stored = readSettings();
+  const { theme, setTheme } = useTheme();
+  const conv = useConversation();
+
+  const [webhookUrl, setWebhookUrl] = useState(stored.webhookUrl ?? "");
+  const [language, setLanguage] = useState(stored.language ?? "en-US");
+  const [autoSpeak, setAutoSpeak] = useState<boolean>(() => {
+    try {
+      const v = localStorage.getItem(CHAT_AUTOSPEAK_KEY);
+      return v == null ? true : v === "1";
+    } catch {
+      return true;
+    }
+  });
+  const [error, setError] = useState<string | null>(null);
+  const [interim, setInterim] = useState("");
+  const [thinking, setThinking] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  // Persist webhook+lang into the shared settings store.
+  useEffect(() => {
+    writeSettings({ webhookUrl, language });
+  }, [webhookUrl, language]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(CHAT_AUTOSPEAK_KEY, autoSpeak ? "1" : "0");
+    } catch {}
+  }, [autoSpeak]);
+
+  // TTS engine — only used for chat replies. We don't render the textarea.
+  const {
+    speakText,
+    stop: stopSpeak,
+    isPlaying: isSpeaking,
+    isSupported: ttsSupported,
+  } = useSpeech();
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  }, [conv.messages.length, thinking]);
+
+  const sendToWebhook = useCallback(
+    async (next: ChatMessage[], userText: string) => {
+      const url = webhookUrl.trim();
+      if (!url) {
+        setError(
+          "No webhook configured — set one on the home page first.",
+        );
+        return;
+      }
+      setError(null);
+      setThinking(true);
+      try {
+        const payload = {
+          text: userText,
+          messages: next.map((m) => ({
+            role: m.role,
+            content: m.content,
+          })),
+          timestamp: new Date().toISOString(),
+        };
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const body = await res.text();
+        const speakable = extractSpeakableText(body) || "(empty response)";
+        conv.addAssistant(speakable);
+        if (autoSpeak && ttsSupported) {
+          speakText(speakable);
+        }
+      } catch (e) {
+        const msg =
+          e instanceof Error ? e.message : "Webhook request failed";
+        setError(msg);
+      } finally {
+        setThinking(false);
+      }
+    },
+    [webhookUrl, conv, autoSpeak, ttsSupported, speakText],
+  );
+
+  // Refs let recognition callbacks read the latest "busy" state without
+  // re-subscribing the recognizer on every render.
+  const busyRef = useRef(false);
+  const stopMicRef = useRef<(() => void) | null>(null);
+
+  // Dictation: route final transcripts straight into the conversation.
+  const handleTranscript = useCallback(
+    (text: string, isFinal: boolean) => {
+      if (isFinal) setInterim("");
+      else setInterim(text);
+    },
+    [],
+  );
+  const handleFinal = useCallback(
+    (chunk: string) => {
+      const trimmed = chunk.trim();
+      if (!trimmed) return;
+      // Drop finals that arrive while a request is already in flight or
+      // while TTS is speaking — without this the recognizer can pick up
+      // the synthesized assistant voice and fire overlapping webhook
+      // requests, corrupting the conversation history.
+      if (busyRef.current) return;
+      // Stop the mic while we're thinking/speaking so the assistant's own
+      // audio doesn't get transcribed back as the next user turn.
+      stopMicRef.current?.();
+      const userMsg = conv.addUser(trimmed);
+      if (!userMsg) return;
+      const next = [...conv.messages, userMsg];
+      void sendToWebhook(next, trimmed);
+    },
+    [conv, sendToWebhook],
+  );
+
+  const {
+    status: recStatus,
+    toggle: toggleMic,
+    stop: stopMic,
+  } = useRecognition({
+    onTranscript: handleTranscript,
+    onFinalTranscript: handleFinal,
+    language,
+  });
+  const isListening = recStatus === "listening";
+  const micUnsupported = recStatus === "unsupported";
+
+  useEffect(() => {
+    stopMicRef.current = stopMic;
+  }, [stopMic]);
+  useEffect(() => {
+    busyRef.current = thinking || isSpeaking;
+  }, [thinking, isSpeaking]);
+
+  // Speaking takes precedence over listening — when TTS is playing the
+  // mic should appear inactive in the UI even if the recognizer hasn't
+  // finished tearing down yet.
+  const status: Status = isSpeaking
+    ? "speaking"
+    : thinking
+    ? "thinking"
+    : isListening
+    ? "listening"
+    : "idle";
+
+  const handleStop = useCallback(() => {
+    stopMic();
+    stopSpeak();
+  }, [stopMic, stopSpeak]);
+
+  const handleCopyAll = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(conv.exportPlain());
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setError("Copy failed — clipboard access denied");
+    }
+  }, [conv]);
+
+  const handleExportJson = useCallback(() => {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    downloadBlob(
+      conv.exportJson(),
+      `speakit-chat-${stamp}.json`,
+      "application/json",
+    );
+  }, [conv]);
+  const handleExportMd = useCallback(() => {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    downloadBlob(
+      conv.exportMarkdown(),
+      `speakit-chat-${stamp}.md`,
+      "text/markdown",
+    );
+  }, [conv]);
+
+  const empty = conv.hydrated && conv.messages.length === 0;
+
+  const statusLabel = useMemo(() => {
+    switch (status) {
+      case "listening":
+        return "Listening…";
+      case "thinking":
+        return "Thinking…";
+      case "speaking":
+        return "Speaking…";
+      default:
+        return webhookUrl
+          ? "Tap the mic and speak"
+          : "Set a webhook on the home page to get started";
+    }
+  }, [status, webhookUrl]);
+
+  return (
+    <div className="min-h-screen bg-background text-foreground flex flex-col">
+      {/* Header */}
+      <header className="sticky top-0 z-30 border-b bg-background/80 backdrop-blur">
+        <div className="max-w-3xl mx-auto flex items-center justify-between gap-3 p-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <Link href="/">
+              <Button
+                variant="ghost"
+                size="icon"
+                className="rounded-full"
+                data-testid="chat-back"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </Button>
+            </Link>
+            <div className="min-w-0">
+              <h1 className="text-lg font-semibold tracking-tight">
+                Chat Mode
+              </h1>
+              <p className="text-xs text-muted-foreground font-mono truncate">
+                {statusLabel}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setAutoSpeak((v) => !v)}
+              className="gap-1.5 rounded-full text-xs h-8"
+              data-testid="chat-toggle-autospeak"
+              title={autoSpeak ? "Auto-speak on" : "Auto-speak off"}
+            >
+              {autoSpeak ? (
+                <Volume2 className="w-4 h-4" />
+              ) : (
+                <VolumeX className="w-4 h-4 text-muted-foreground" />
+              )}
+              <span className="hidden sm:inline">
+                {autoSpeak ? "Speak" : "Muted"}
+              </span>
+            </Button>
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="rounded-full"
+                  data-testid="chat-settings"
+                >
+                  <Settings className="w-4 h-4" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="w-72 space-y-3">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Language
+                  </label>
+                  <Select value={language} onValueChange={setLanguage}>
+                    <SelectTrigger
+                      className="h-9 rounded-xl"
+                      data-testid="chat-language"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {STT_LANGUAGES.map((l) => (
+                        <SelectItem key={l.code} value={l.code}>
+                          {l.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Webhook
+                  </label>
+                  <p className="text-xs text-muted-foreground break-all font-mono">
+                    {webhookUrl || "Not set"}
+                  </p>
+                  <Link href="/">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="w-full rounded-xl"
+                    >
+                      Edit on home page
+                    </Button>
+                  </Link>
+                </div>
+                <label className="flex items-center justify-between gap-3 pt-2 border-t cursor-pointer">
+                  <span className="text-xs text-muted-foreground">
+                    Auto-speak replies
+                  </span>
+                  <Switch
+                    checked={autoSpeak}
+                    onCheckedChange={setAutoSpeak}
+                  />
+                </label>
+              </PopoverContent>
+            </Popover>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+              className="rounded-full"
+              data-testid="chat-theme-toggle"
+            >
+              {theme === "dark" ? (
+                <Sun className="w-5 h-5" />
+              ) : (
+                <Moon className="w-5 h-5" />
+              )}
+            </Button>
+          </div>
+        </div>
+
+        {/* Toolbar */}
+        <div className="max-w-3xl mx-auto px-4 pb-3 flex items-center gap-1.5 flex-wrap">
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={handleCopyAll}
+            disabled={empty}
+            className="gap-1.5 rounded-full text-xs h-8"
+            data-testid="chat-copy-all"
+          >
+            {copied ? (
+              <Check className="w-3.5 h-3.5 text-primary" />
+            ) : (
+              <Copy className="w-3.5 h-3.5" />
+            )}
+            {copied ? "Copied" : "Copy"}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={handleExportJson}
+            disabled={empty}
+            className="gap-1.5 rounded-full text-xs h-8"
+            data-testid="chat-export-json"
+          >
+            <Download className="w-3.5 h-3.5" /> JSON
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={handleExportMd}
+            disabled={empty}
+            className="gap-1.5 rounded-full text-xs h-8"
+            data-testid="chat-export-md"
+          >
+            <Download className="w-3.5 h-3.5" /> Markdown
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              conv.clear();
+              setError(null);
+            }}
+            disabled={empty}
+            className="gap-1.5 rounded-full text-xs h-8 text-muted-foreground hover:text-destructive ml-auto"
+            data-testid="chat-clear"
+          >
+            <Trash2 className="w-3.5 h-3.5" /> Clear
+          </Button>
+        </div>
+      </header>
+
+      {/* Messages */}
+      <main
+        ref={scrollRef}
+        className="flex-1 overflow-y-auto"
+        data-testid="chat-feed"
+      >
+        <div className="max-w-3xl mx-auto px-4 py-6 pb-40 space-y-4">
+          {empty && (
+            <div
+              className="text-center py-16 space-y-3"
+              data-testid="chat-empty"
+            >
+              <div className="mx-auto w-14 h-14 rounded-2xl bg-primary/10 flex items-center justify-center">
+                <Bot className="w-7 h-7 text-primary" />
+              </div>
+              <h2 className="text-xl font-semibold">
+                Voice assistant chat
+              </h2>
+              <p className="text-sm text-muted-foreground max-w-md mx-auto">
+                Tap the mic and speak — your message is sent to the
+                configured webhook with the full conversation history, and
+                the reply is read back aloud.
+              </p>
+              {!webhookUrl && (
+                <Link href="/">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="rounded-full mt-2"
+                    data-testid="chat-empty-configure"
+                  >
+                    Configure webhook
+                  </Button>
+                </Link>
+              )}
+            </div>
+          )}
+
+          {conv.messages.map((m) => (
+            <div
+              key={m.id}
+              className={`flex gap-2 ${
+                m.role === "user" ? "justify-end" : "justify-start"
+              }`}
+              data-testid={`chat-msg-${m.role}`}
+            >
+              {m.role === "assistant" && (
+                <div className="shrink-0 w-7 h-7 rounded-full bg-primary/10 flex items-center justify-center">
+                  <Bot className="w-4 h-4 text-primary" />
+                </div>
+              )}
+              <div
+                className={`px-4 py-2.5 rounded-2xl max-w-[80%] whitespace-pre-wrap text-sm leading-relaxed shadow-sm ${
+                  m.role === "user"
+                    ? "bg-primary text-primary-foreground rounded-br-sm"
+                    : "bg-card border rounded-bl-sm"
+                }`}
+              >
+                {m.content}
+              </div>
+              {m.role === "user" && (
+                <div className="shrink-0 w-7 h-7 rounded-full bg-muted flex items-center justify-center">
+                  <User className="w-4 h-4 text-muted-foreground" />
+                </div>
+              )}
+            </div>
+          ))}
+
+          {thinking && (
+            <div
+              className="flex gap-2 justify-start"
+              data-testid="chat-thinking"
+            >
+              <div className="shrink-0 w-7 h-7 rounded-full bg-primary/10 flex items-center justify-center">
+                <Bot className="w-4 h-4 text-primary" />
+              </div>
+              <div className="px-4 py-3 rounded-2xl bg-card border rounded-bl-sm flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-muted-foreground/50 animate-bounce" />
+                <span
+                  className="w-2 h-2 rounded-full bg-muted-foreground/50 animate-bounce"
+                  style={{ animationDelay: "120ms" }}
+                />
+                <span
+                  className="w-2 h-2 rounded-full bg-muted-foreground/50 animate-bounce"
+                  style={{ animationDelay: "240ms" }}
+                />
+              </div>
+            </div>
+          )}
+
+          {isListening && interim && (
+            <div className="flex justify-end">
+              <div className="px-4 py-2.5 rounded-2xl max-w-[80%] text-sm leading-relaxed bg-primary/20 text-primary-foreground/80 italic">
+                {interim}…
+              </div>
+            </div>
+          )}
+
+          {error && (
+            <div
+              className="text-xs text-destructive text-center font-mono px-4 py-2 rounded-lg bg-destructive/10"
+              data-testid="chat-error"
+            >
+              {error}
+            </div>
+          )}
+        </div>
+      </main>
+
+      {/* Composer */}
+      <div className="fixed bottom-0 inset-x-0 border-t bg-background/95 backdrop-blur">
+        <div className="max-w-3xl mx-auto p-4 flex items-center justify-center gap-3">
+          {micUnsupported ? (
+            <p className="text-xs text-muted-foreground text-center">
+              Your browser does not support voice input. Try Chrome, Edge,
+              or Safari.
+            </p>
+          ) : (
+            <>
+              <Button
+                size="lg"
+                onClick={toggleMic}
+                disabled={thinking}
+                className={`h-16 w-16 rounded-full shadow-lg transition-transform ${
+                  isListening
+                    ? "bg-destructive hover:bg-destructive/90 text-destructive-foreground shadow-destructive/20 scale-105"
+                    : "shadow-primary/20 hover:scale-105"
+                }`}
+                data-testid="chat-mic"
+              >
+                {isListening ? (
+                  <MicOff className="w-7 h-7" />
+                ) : thinking ? (
+                  <Loader2 className="w-7 h-7 animate-spin" />
+                ) : (
+                  <Mic className="w-7 h-7" />
+                )}
+              </Button>
+              {(isListening || isSpeaking) && (
+                <Button
+                  variant="secondary"
+                  size="lg"
+                  onClick={handleStop}
+                  className="h-12 w-12 rounded-full"
+                  data-testid="chat-stop"
+                >
+                  <Square className="w-4 h-4 fill-current" />
+                </Button>
+              )}
+            </>
+          )}
+          {isListening && (
+            <span className="absolute left-1/2 -top-2 -translate-x-1/2 flex h-2.5 w-2.5">
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-destructive opacity-75" />
+              <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-destructive" />
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react";
+import { Link, useLocation } from "wouter";
 import { useSpeech } from "@/hooks/useSpeech";
 import { useRecognition } from "@/hooks/useRecognition";
 import { useAiSpeech, AI_VOICES, type AiVoice } from "@/hooks/useAiSpeech";
@@ -19,7 +20,7 @@ import {
   Play, Pause, Square, Moon, Sun, LinkIcon, AlertCircle,
   Mic, MicOff, Copy, Check, Webhook, Zap, ChevronDown,
   Languages, Trash2, Download, Send, Volume2, Keyboard,
-  Sparkles, Loader2,
+  Sparkles, Loader2, MessageSquare,
 } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -145,6 +146,7 @@ function extractSpeakableText(body: string): string | null {
 
 export default function Home() {
   const stored = readStored();
+  const [, navigate] = useLocation();
 
   const {
     text, setText, isPlaying, isPaused,
@@ -227,6 +229,10 @@ export default function Home() {
   useEffect(() => {
     setOrigin(window.location.origin);
     const params = new URLSearchParams(window.location.search);
+    if (params.get("mode") === "chat") {
+      navigate("/chat");
+      return;
+    }
     const webhookParam = params.get("webhook");
     if (webhookParam) setWebhookUrl(decodeURIComponent(webhookParam));
     const langParam = params.get("lang");
@@ -253,7 +259,7 @@ export default function Home() {
       // Stop polling after 5s no matter what
       setTimeout(() => clearInterval(timer), 5000);
     }
-  }, [speakText]);
+  }, [speakText, navigate]);
 
   // Persist settings whenever they change
   useEffect(() => {
@@ -709,6 +715,17 @@ export default function Home() {
             </p>
           </div>
           <div className="flex items-center gap-2">
+            <Link href="/chat">
+              <Button
+                variant="outline"
+                size="sm"
+                className="gap-1.5 rounded-full"
+                data-testid="button-chat-mode"
+              >
+                <MessageSquare className="w-4 h-4" />
+                <span className="hidden sm:inline">Chat mode</span>
+              </Button>
+            </Link>
             {(aiVoice || (aiDictation && aiRec.status !== "unsupported")) && (
               <div
                 className="hidden sm:flex items-center gap-1.5 text-xs font-mono px-3 py-1.5 rounded-full bg-primary/10 text-primary"
@@ -1167,6 +1184,9 @@ export default function Home() {
                 <TabsTrigger value="premium" className="flex-1 gap-1.5" data-testid="tab-premium">
                   <Sparkles className="w-3 h-3" /> Premium
                 </TabsTrigger>
+                <TabsTrigger value="chat" className="flex-1 gap-1.5" data-testid="tab-chat">
+                  <MessageSquare className="w-3 h-3" /> Chat
+                </TabsTrigger>
                 <TabsTrigger value="js" className="flex-1">JavaScript</TabsTrigger>
               </TabsList>
 
@@ -1335,6 +1355,48 @@ export default function Home() {
                 <p className="text-xs text-muted-foreground">
                   Costs flow through your Replit AI credits — see your Replit billing dashboard for current per-minute / per-token rates.
                 </p>
+              </TabsContent>
+
+              {/* Chat mode tab */}
+              <TabsContent value="chat" className="space-y-4 mt-4" data-testid="tab-chat-content">
+                <p className="text-sm text-muted-foreground">
+                  Chat mode turns SpeakIt into a hands-free voice assistant for your webhook. Each utterance is posted with the full conversation history so your backend keeps multi-turn context.
+                </p>
+                <div className="space-y-3">
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Open chat mode</div>
+                  <CodeBlock>{`${origin}/chat`}</CodeBlock>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Redirect via query param</div>
+                  <CodeBlock>{`${origin}/?mode=chat`}</CodeBlock>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Webhook payload (POST JSON)</div>
+                  <CodeBlock>{`{
+  "text": "latest user message",
+  "messages": [
+    { "role": "user",      "content": "Hi there" },
+    { "role": "assistant", "content": "Hello! How can I help?" },
+    { "role": "user",      "content": "latest user message" }
+  ],
+  "timestamp": "2024-01-01T12:00:00.000Z"
+}`}</CodeBlock>
+                  <p className="text-sm text-muted-foreground">
+                    The <code className="bg-muted px-1 rounded">messages</code> array is OpenAI-compatible — point your webhook straight at an LLM, or unwrap and forward as needed. Replies are parsed with the same shapes as the home-page webhook (plain string, <code className="bg-muted px-1 rounded">{`{text}`}</code>, OpenAI / Anthropic responses).
+                  </p>
+                </div>
+                <div className="rounded-xl border overflow-hidden text-sm mt-2">
+                  <table className="w-full">
+                    <thead className="bg-muted">
+                      <tr>
+                        <th className="px-4 py-2.5 text-left font-medium">Feature</th>
+                        <th className="px-4 py-2.5 text-left font-medium">Where</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y">
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">Conversation history</td><td className="px-4 py-2.5 text-muted-foreground">Persisted in <code className="bg-muted px-1 rounded">localStorage</code> (survives reloads)</td></tr>
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">Auto-speak replies</td><td className="px-4 py-2.5 text-muted-foreground">Toggle in the chat header</td></tr>
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">Export</td><td className="px-4 py-2.5 text-muted-foreground">Copy, JSON, or Markdown from the toolbar</td></tr>
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">Webhook + language</td><td className="px-4 py-2.5 text-muted-foreground">Shared with the home-page settings</td></tr>
+                    </tbody>
+                  </table>
+                </div>
               </TabsContent>
 
               {/* JS API tab */}
