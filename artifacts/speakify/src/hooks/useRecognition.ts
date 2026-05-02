@@ -50,6 +50,8 @@ export function useRecognition({ onTranscript, onFinalTranscript, language = "en
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const interimRef = useRef("");
+  const wantListeningRef = useRef(false);
+  const restartTimerRef = useRef<number | null>(null);
 
   const onTranscriptRef = useRef(onTranscript);
   const onFinalRef = useRef(onFinalTranscript);
@@ -63,9 +65,9 @@ export function useRecognition({ onTranscript, onFinalTranscript, language = "en
     }
   }, [language]);
 
-  const start = useCallback(() => {
+  const spawn = useCallback((): SpeechRecognitionLike | null => {
     const SR = getSpeechRecognitionCtor();
-    if (!SR) return;
+    if (!SR) return null;
 
     const recognition = new SR();
     recognition.continuous = true;
@@ -97,25 +99,89 @@ export function useRecognition({ onTranscript, onFinalTranscript, language = "en
     };
 
     recognition.onerror = (e) => {
-      if (e.error !== "aborted") {
+      // "no-speech", "audio-capture", "network" can fire mid-session in Chrome.
+      // Don't surface these as a stop — onend will follow and we'll restart.
+      // Only "not-allowed" (denied mic permission) and "service-not-allowed"
+      // are terminal: stop wanting to listen.
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+        wantListeningRef.current = false;
         setStatus("idle");
       }
     };
 
     recognition.onend = () => {
       interimRef.current = "";
-      setStatus("idle");
+      // Chrome's Web Speech API auto-stops after a few seconds of silence
+      // even with continuous=true. If the user still wants to dictate,
+      // re-arm a fresh recognizer.
+      if (wantListeningRef.current) {
+        if (restartTimerRef.current !== null) {
+          window.clearTimeout(restartTimerRef.current);
+        }
+        restartTimerRef.current = window.setTimeout(() => {
+          restartTimerRef.current = null;
+          if (!wantListeningRef.current) return;
+          const next = spawn();
+          if (next) {
+            recognitionRef.current = next;
+            try {
+              next.start();
+            } catch {
+              wantListeningRef.current = false;
+              setStatus("idle");
+            }
+          }
+        }, 250);
+      } else {
+        setStatus("idle");
+      }
     };
 
-    recognitionRef.current = recognition;
-    recognition.start();
+    return recognition;
   }, []);
 
+  const start = useCallback(() => {
+    if (wantListeningRef.current) return;
+    const recognition = spawn();
+    if (!recognition) return;
+    wantListeningRef.current = true;
+    recognitionRef.current = recognition;
+    try {
+      recognition.start();
+    } catch {
+      wantListeningRef.current = false;
+      setStatus("idle");
+    }
+  }, [spawn]);
+
   const stop = useCallback(() => {
-    recognitionRef.current?.stop();
+    wantListeningRef.current = false;
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // ignore
+    }
     recognitionRef.current = null;
     interimRef.current = "";
     setStatus("idle");
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      wantListeningRef.current = false;
+      if (restartTimerRef.current !== null) {
+        window.clearTimeout(restartTimerRef.current);
+      }
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+    };
   }, []);
 
   const toggle = useCallback(() => {
