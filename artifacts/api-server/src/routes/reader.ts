@@ -164,6 +164,10 @@ function stripHtml(html: string): { title: string; text: string } {
   return { title, text: body };
 }
 
+router.get("/reader/status", (_req, res) => {
+  res.json({ enabled: true });
+});
+
 router.post("/reader/fetch", async (req, res) => {
   const url: unknown = req.body?.url;
   if (typeof url !== "string" || !url.trim()) {
