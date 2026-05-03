@@ -24,7 +24,10 @@ export interface LoadedBook {
 }
 
 interface Props {
-  onLoad: (text: string, source?: string) => void;
+  // sourceUrl is the canonical URL (when fetched from the web) used by
+  // the listening queue for dedupe; for local files it's omitted and the
+  // display label/filename serves as the key.
+  onLoad: (text: string, source?: string, sourceUrl?: string) => void;
   onError?: (message: string) => void;
   // Fired when an EPUB is loaded so the page can render a chapter selector.
   onLoadBook?: (book: LoadedBook) => void;
@@ -129,7 +132,9 @@ export function ReaderMode({
         }
         const title = String(data.title || "").trim();
         const text = title ? `${title}\n\n${body}` : body;
-        onLoad(text, label);
+        // Pass the canonical URL so the listening queue can dedupe by it
+        // even when two visits return slightly different display labels.
+        onLoad(text, label, trimmed);
         setLastSource(label);
         return text;
       } catch (e) {
