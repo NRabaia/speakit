@@ -17,62 +17,35 @@ interface UseAiSpeechOptions {
   onError?: (msg: string) => void;
 }
 
-// Premium TTS without true streaming: the upstream proxy doesn't expose
-// audio/speech and refuses streamed MP3, so we approximate by splitting
-// the input into sentence-sized chunks, fetching them in parallel and
-// playing them sequentially. The first chunk is small so playback starts
-// in ~1s even for long passages; later chunks are pre-fetched so there
-// is no audible gap. Speed is applied via audio.playbackRate so we don't
-// re-render server-side. Pause/Stop/Resume act on the active chunk.
-const CHUNK_MAX_CHARS = 280;
-const FETCH_CONCURRENCY = 3;
-
-export function splitIntoChunks(
-  text: string,
-  max = CHUNK_MAX_CHARS,
-): string[] {
-  const out: string[] = [];
-  // Sentence-ish segments with delimiters preserved, plus standalone
-  // newline runs so paragraph breaks become natural chunk boundaries.
-  const segments =
-    text.match(/[^.!?\n\r]+[.!?]+|[^.!?\n\r]+(?=\n|\r|$)|[\n\r]+/g) || [text];
-  let buf = "";
-  const flush = () => {
-    const t = buf.trim();
-    if (t) out.push(t);
-    buf = "";
-  };
-  for (const seg of segments) {
-    if (!seg) continue;
-    if (buf.length > 0 && buf.length + seg.length > max) {
-      flush();
-    }
-    buf += seg;
-    // A single segment longer than max gets hard-split on the nearest
-    // comma or whitespace so we still hit the latency budget.
-    while (buf.length > max * 1.7) {
-      let cut = buf.lastIndexOf(", ", max);
-      if (cut < max * 0.4) cut = buf.lastIndexOf(" ", max);
-      if (cut < max * 0.4) cut = max;
-      out.push(buf.slice(0, cut + 1).trim());
-      buf = buf.slice(cut + 1).trimStart();
-    }
-  }
-  flush();
-  return out.filter(Boolean);
-}
+// Premium TTS over a single NDJSON stream. The server orchestrates
+// chunking + upstream synthesis so one playback = one /api/tts call
+// (regardless of chunk count) and the per-IP rate limiter doesn't
+// penalize long passages. The hook plays each chunk's MP3 sequentially
+// via a single <audio> element and concatenates blobs into a single
+// download URL once all chunks have arrived.
 
 interface PlaySession {
-  chunks: string[];
+  total: number;
   blobs: (Blob | null)[];
+  // One promise per chunk, resolved as the chunk's blob arrives over
+  // the NDJSON stream. The playback driver awaits these in index order.
   blobPromises: Promise<Blob>[];
-  // Object URL for the chunk currently bound to the audio element. We
-  // only keep one alive at a time during playback so memory stays small;
-  // the download URL is built separately from the full blob list.
+  resolvers: Array<{
+    resolve: (b: Blob) => void;
+    reject: (e: Error) => void;
+  }>;
   activeUrl: string | null;
   playIdx: number;
   aborted: boolean;
-  ctrls: AbortController[];
+  ctrl: AbortController;
+}
+
+function base64ToBlob(b64: string, type: string): Blob {
+  const bin = atob(b64);
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type });
 }
 
 export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
@@ -84,8 +57,7 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const sessionRef = useRef<PlaySession | null>(null);
-  // Latest rate kept in a ref so chunk advances pick it up without
-  // depending on stale callback closures.
+
   const rateRef = useRef(rate);
   useEffect(() => {
     rateRef.current = rate;
@@ -97,8 +69,8 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
     onErrorRef.current = onError;
   }, [onError]);
 
-  // Forward declaration via ref so the audio element's onended (set up
-  // in ensureAudio) can call into the latest playNext implementation.
+  // Forward declaration so the audio element's onended handler (set up
+  // once in ensureAudio) can call into the latest playNext closure.
   const playNextRef = useRef<() => void>(() => {});
 
   const ensureAudio = useCallback((): HTMLAudioElement => {
@@ -110,9 +82,9 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
         setIsPaused(false);
       };
       a.onpause = () => {
-        // Natural end-of-chunk also fires pause; onended advances and
-        // will re-set isPlaying=true for the next chunk, so we only
-        // mark paused on user-initiated pauses.
+        // Natural end-of-chunk also fires pause; differentiate via
+        // a.ended so user-initiated pauses can flip to the paused state
+        // while end-of-chunk lets onended advance silently.
         if (!a.ended) {
           setIsPlaying(false);
           setIsPaused(true);
@@ -135,13 +107,20 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
     const s = sessionRef.current;
     if (s) {
       s.aborted = true;
-      s.ctrls.forEach((c) => {
+      try {
+        s.ctrl.abort();
+      } catch {
+        // ignore
+      }
+      // Resolve any pending chunk promises with a rejection so awaiters
+      // can bail out promptly.
+      for (const r of s.resolvers) {
         try {
-          c.abort();
+          r.reject(new Error("aborted"));
         } catch {
-          // ignore
+          // already settled
         }
-      });
+      }
       if (s.activeUrl) {
         URL.revokeObjectURL(s.activeUrl);
         s.activeUrl = null;
@@ -187,170 +166,73 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
       const trimmed = text.trim();
       if (!trimmed) return;
       stop();
-
-      const chunks = splitIntoChunks(trimmed);
-      if (chunks.length === 0) return;
-
       setLastText(trimmed);
       setIsLoading(true);
 
-      // Build per-chunk promises ahead of time so the playback driver
-      // can await any chunk regardless of fetch ordering.
-      const resolvers: Array<{
-        resolve: (b: Blob) => void;
-        reject: (e: Error) => void;
-      }> = [];
-      const blobPromises: Promise<Blob>[] = chunks.map(
-        (_, i) =>
-          new Promise<Blob>((resolve, reject) => {
-            resolvers[i] = { resolve, reject };
-          }),
-      );
-      // Swallow unhandled rejections; the playback driver awaits these
-      // directly and surfaces errors there.
-      blobPromises.forEach((p) => {
-        p.catch(() => {});
-      });
-
+      const ctrl = new AbortController();
       const session: PlaySession = {
-        chunks,
-        blobs: new Array<Blob | null>(chunks.length).fill(null),
-        blobPromises,
+        total: 0,
+        blobs: [],
+        blobPromises: [],
+        resolvers: [],
         activeUrl: null,
         playIdx: 0,
         aborted: false,
-        ctrls: [],
+        ctrl,
       };
       sessionRef.current = session;
 
-      // Worker pool: each worker pops the next chunk index from a shared
-      // cursor and fetches it. FETCH_CONCURRENCY caps simultaneous
-      // requests so we don't trip the server rate limit on long inputs.
-      let cursor = 0;
-      const workerCount = Math.min(FETCH_CONCURRENCY, chunks.length);
       const failSession = (msg: string) => {
         if (session.aborted) return;
         session.aborted = true;
-        session.ctrls.forEach((c) => {
-          try {
-            c.abort();
-          } catch {
-            // ignore
-          }
-        });
-        for (const r of resolvers) {
+        try {
+          ctrl.abort();
+        } catch {
+          // ignore
+        }
+        for (const r of session.resolvers) {
           try {
             r.reject(new Error(msg));
           } catch {
             // already settled
           }
         }
-        onErrorRef.current?.(msg);
         if (sessionRef.current === session) {
           setIsLoading(false);
           setIsPlaying(false);
           setIsPaused(false);
         }
+        onErrorRef.current?.(msg);
       };
 
-      const runWorker = async () => {
-        while (!session.aborted) {
-          const idx = cursor++;
-          if (idx >= chunks.length) return;
-          const ctrl = new AbortController();
-          session.ctrls.push(ctrl);
-          try {
-            const res = await fetch("/api/tts", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "X-Speakit-Client": "1",
-              },
-              body: JSON.stringify({ text: chunks[idx], voice }),
-              signal: ctrl.signal,
-            });
-            if (session.aborted) return;
-            if (!res.ok) {
-              let msg = `TTS failed (${res.status})`;
-              if (res.status === 503) {
-                msg =
-                  "Premium voices unavailable — the OpenAI integration is not configured on this server.";
-              } else {
-                try {
-                  const data = await res.json();
-                  if (data?.error) msg = String(data.error);
-                } catch {
-                  // ignore
-                }
-              }
-              failSession(msg);
-              return;
-            }
-            const blob = await res.blob();
-            if (session.aborted) return;
-            session.blobs[idx] = blob;
-            resolvers[idx].resolve(blob);
-            // Once every chunk is in, stitch them into a single MP3
-            // for download. MP3 frames concatenate cleanly so the
-            // resulting blob is a valid file.
-            if (session.blobs.every((b) => b)) {
-              const all = new Blob(session.blobs as Blob[], {
-                type: "audio/mpeg",
-              });
-              const url = URL.createObjectURL(all);
-              if (sessionRef.current === session) {
-                setAudioUrl((prev) => {
-                  if (prev) URL.revokeObjectURL(prev);
-                  return url;
-                });
-              } else {
-                URL.revokeObjectURL(url);
-              }
-            }
-          } catch (err: unknown) {
-            if ((err as { name?: string })?.name === "AbortError") return;
-            const msg =
-              err instanceof Error
-                ? err.message
-                : "Failed to fetch premium voice";
-            failSession(msg);
+      // Playback driver — awaits chunk[idx]'s blob, swaps it into the
+      // audio element and plays. Re-entered from the audio element's
+      // onended event for chunks 1..N.
+      const playChunk = async (idx: number): Promise<void> => {
+        if (session.aborted || sessionRef.current !== session) return;
+        if (idx >= session.blobPromises.length) {
+          // Stream may not have advertised this chunk yet; if the stream
+          // ended (total set) and idx >= total, we're done.
+          if (session.total > 0 && idx >= session.total) {
+            setIsPlaying(false);
+            setIsPaused(false);
             return;
           }
-        }
-      };
-      for (let w = 0; w < workerCount; w++) {
-        void runWorker();
-      }
-
-      // Playback driver — awaits the next chunk's blob, swaps it into
-      // the audio element, and plays. Called both for chunk 0 (below)
-      // and from the audio element's onended handler for subsequent
-      // chunks.
-      const playNext = async () => {
-        const s = sessionRef.current;
-        if (!s || s !== session) return;
-        if (s.aborted) return;
-        const idx = s.playIdx;
-        if (idx >= s.chunks.length) {
-          setIsPlaying(false);
-          setIsPaused(false);
-          // Keep the session attached so audioUrl (download) stays
-          // associated with the most recent speak().
-          return;
+          // Otherwise wait briefly for meta/chunks to arrive. This path
+          // should be rare because meta is the first message.
+          await new Promise((r) => setTimeout(r, 50));
+          return playChunk(idx);
         }
         let blob: Blob;
         try {
-          blob = await s.blobPromises[idx];
+          blob = await session.blobPromises[idx];
         } catch {
-          // Errors are surfaced by failSession; just bail out here.
           return;
         }
-        if (s.aborted || sessionRef.current !== s) return;
-        // Swap blob URLs: revoke the previous chunk's URL before
-        // creating the new one so we don't leak across long playlists.
+        if (session.aborted || sessionRef.current !== session) return;
         const newUrl = URL.createObjectURL(blob);
-        const prevUrl = s.activeUrl;
-        s.activeUrl = newUrl;
+        const prevUrl = session.activeUrl;
+        session.activeUrl = newUrl;
         const audio = ensureAudio();
         audio.src = newUrl;
         audio.playbackRate = rateRef.current;
@@ -375,20 +257,157 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
           return;
         }
         s.playIdx += 1;
-        if (s.playIdx >= s.chunks.length) {
+        if (s.total > 0 && s.playIdx >= s.total) {
           setIsPlaying(false);
           setIsPaused(false);
           return;
         }
-        void playNext();
+        void playChunk(s.playIdx);
       };
 
-      await playNext();
+      try {
+        const res = await fetch("/api/tts", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Speakit-Client": "1",
+            Accept: "application/x-ndjson",
+          },
+          body: JSON.stringify({ text: trimmed, voice }),
+          signal: ctrl.signal,
+        });
+        if (!res.ok) {
+          let errMsg = `TTS failed (${res.status})`;
+          if (res.status === 503) {
+            errMsg =
+              "Premium voices unavailable — the OpenAI integration is not configured on this server.";
+          } else if (res.status === 429) {
+            errMsg = "Rate limit exceeded. Try again in a minute.";
+          } else {
+            try {
+              const data = await res.json();
+              if (data?.error) errMsg = String(data.error);
+            } catch {
+              // ignore
+            }
+          }
+          failSession(errMsg);
+          return;
+        }
+        if (!res.body) {
+          failSession("Streaming TTS response had no body");
+          return;
+        }
+
+        // Drain the NDJSON stream. Kick off chunk-0 playback as soon as
+        // its message arrives so audio starts within ~1s of the first
+        // upstream completion.
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        let playbackKickedOff = false;
+
+        const handleMessage = (msg: Record<string, unknown>) => {
+          if (session.aborted) return;
+          if (msg["type"] === "meta") {
+            const total = Number(msg["total"]) || 0;
+            session.total = total;
+            session.blobs = new Array<Blob | null>(total).fill(null);
+            session.blobPromises = new Array(total)
+              .fill(null)
+              .map(
+                (_, i) =>
+                  new Promise<Blob>((resolve, reject) => {
+                    session.resolvers[i] = { resolve, reject };
+                  }),
+              );
+            session.blobPromises.forEach((p) => {
+              p.catch(() => {});
+            });
+          } else if (msg["type"] === "chunk") {
+            const i = Number(msg["i"]);
+            const audio = msg["audio"];
+            if (
+              !Number.isFinite(i) ||
+              i < 0 ||
+              i >= session.blobs.length ||
+              typeof audio !== "string"
+            ) {
+              return;
+            }
+            const blob = base64ToBlob(audio, "audio/mpeg");
+            session.blobs[i] = blob;
+            session.resolvers[i]?.resolve(blob);
+            if (!playbackKickedOff) {
+              playbackKickedOff = true;
+              void playChunk(0);
+            }
+            if (session.blobs.every((b) => b)) {
+              const all = new Blob(session.blobs as Blob[], {
+                type: "audio/mpeg",
+              });
+              const url = URL.createObjectURL(all);
+              if (sessionRef.current === session) {
+                setAudioUrl((prev) => {
+                  if (prev) URL.revokeObjectURL(prev);
+                  return url;
+                });
+              } else {
+                URL.revokeObjectURL(url);
+              }
+            }
+          } else if (msg["type"] === "error") {
+            failSession(String(msg["message"] || "TTS upstream failed"));
+          } else if (msg["type"] === "done") {
+            // Server signaled completion. If somehow we never got any
+            // chunks, surface an error.
+            if (session.total === 0) {
+              failSession("TTS stream ended before any audio arrived");
+            }
+          }
+        };
+
+        while (true) {
+          if (session.aborted) break;
+          const { done, value } = await reader.read();
+          if (value) buf += decoder.decode(value, { stream: true });
+          if (done) {
+            buf += decoder.decode();
+            break;
+          }
+          let nl = buf.indexOf("\n");
+          while (nl >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (line) {
+              try {
+                handleMessage(JSON.parse(line));
+              } catch {
+                // skip malformed line
+              }
+            }
+            nl = buf.indexOf("\n");
+          }
+        }
+        const tail = buf.trim();
+        if (tail) {
+          try {
+            handleMessage(JSON.parse(tail));
+          } catch {
+            // ignore
+          }
+        }
+      } catch (err: unknown) {
+        if ((err as { name?: string })?.name === "AbortError") return;
+        const msg =
+          err instanceof Error ? err.message : "Failed to fetch premium voice";
+        failSession(msg);
+      }
     },
     [voice, stop, ensureAudio],
   );
 
-  // Cleanup on unmount: abort everything and revoke any blob URLs.
+  // Cleanup on unmount: abort the in-flight stream and revoke any URLs.
   useEffect(() => {
     return () => {
       teardownSession(true);

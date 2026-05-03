@@ -224,19 +224,91 @@ function gateRequest(
   return null;
 }
 
+// Sentence-aware chunker used by the streaming TTS pipeline. Capping each
+// chunk near ~280 chars keeps first-byte latency around 1–2s while
+// remaining short enough that several chunks can be synthesized in
+// parallel within the proxy's per-call latency budget.
+const TTS_CHUNK_MAX_CHARS = 280;
+const TTS_UPSTREAM_CONCURRENCY = 3;
+function splitTtsIntoChunks(text: string, max = TTS_CHUNK_MAX_CHARS): string[] {
+  const out: string[] = [];
+  const segments =
+    text.match(/[^.!?\n\r]+[.!?]+|[^.!?\n\r]+(?=\n|\r|$)|[\n\r]+/g) || [text];
+  let buf = "";
+  const flush = () => {
+    const t = buf.trim();
+    if (t) out.push(t);
+    buf = "";
+  };
+  for (const seg of segments) {
+    if (!seg) continue;
+    if (buf.length > 0 && buf.length + seg.length > max) flush();
+    buf += seg;
+    while (buf.length > max * 1.7) {
+      let cut = buf.lastIndexOf(", ", max);
+      if (cut < max * 0.4) cut = buf.lastIndexOf(" ", max);
+      if (cut < max * 0.4) cut = max;
+      out.push(buf.slice(0, cut + 1).trim());
+      buf = buf.slice(cut + 1).trimStart();
+    }
+  }
+  flush();
+  return out.filter(Boolean);
+}
+
+async function synthesizeChunk(text: string, voice: string): Promise<string> {
+  const upstream = await fetch(`${BASE_URL}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: "gpt-audio",
+      modalities: ["text", "audio"],
+      audio: { voice, format: "mp3" },
+      messages: [
+        {
+          role: "system",
+          content:
+            "You are a text-to-speech engine. Read the user's text aloud verbatim. Do not add commentary, greetings, or any extra words.",
+        },
+        { role: "user", content: text },
+      ],
+    }),
+  });
+  if (!upstream.ok) {
+    const errText = await upstream.text();
+    throw new Error(`Upstream ${upstream.status}: ${errText.slice(0, 200)}`);
+  }
+  const data = (await upstream.json()) as {
+    choices?: Array<{ message?: { audio?: { data?: string } } }>;
+  };
+  const b64 = data.choices?.[0]?.message?.audio?.data;
+  if (!b64) throw new Error("Upstream returned no audio data");
+  return b64;
+}
+
 // POST /api/tts — Premium text-to-speech via OpenAI.
-// Body: { text, voice }. Returns audio/mpeg (MP3) bytes.
+// Body: { text, voice }. Streams NDJSON so playback can begin within ~1s
+// for long passages instead of waiting for the entire MP3 to be rendered.
 //
-// Implementation note: the Replit AI integrations proxy explicitly does NOT
-// expose `/audio/speech` — calling it returns
-//   400 { code: "INVALID_ENDPOINT", message: "Endpoint: 'POST /audio/speech'
-//   is not supported." }
-// — so we synthesize via `gpt-audio` chat completions with audio modality,
-// which is the only TTS surface the proxy makes available. We also can't
-// stream MP3: the proxy refuses `stream:true` with `audio.format:"mp3"`
-// ("Supported values are: 'pcm16'") and we don't ship an ffmpeg transcoder
-// for PCM16→MP3, so the response is buffered. Speed is applied client-side
-// via <audio>.playbackRate so the rendered MP3 always plays at 1×.
+// Wire format: one JSON object per line.
+//   {"type":"meta","total":N,"chunks":[{"i":0,"chars":123}, …]}
+//   {"type":"chunk","i":0,"audio":"<base64 mp3>"}
+//   …
+//   {"type":"done"}
+//   {"type":"error","message":"…"}   (terminal; no further chunks)
+//
+// Implementation notes: the Replit AI integrations proxy does NOT expose
+// /audio/speech and refuses true streamed MP3 (audio.format:"mp3" + stream
+// returns "Supported values are: 'pcm16'"), and we don't ship an ffmpeg
+// transcoder for PCM16→MP3. So we approximate streaming by chunking the
+// input, synthesizing chunks via gpt-audio chat completions with bounded
+// upstream concurrency, and emitting them in order as they finish. From
+// the rate limiter's perspective each /api/tts call is ONE request,
+// regardless of how many upstream chunks it ends up making, so long
+// passages don't burn through the per-IP TTS bucket.
 router.post(
   "/tts",
   expressJson({ limit: "256kb" }),
@@ -259,57 +331,78 @@ router.post(
         ? voiceRaw
         : "alloy";
 
-    try {
-      const upstream = await fetch(`${BASE_URL}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${API_KEY}`,
-        },
-        body: JSON.stringify({
-          model: "gpt-audio",
-          modalities: ["text", "audio"],
-          audio: { voice, format: "mp3" },
-          messages: [
-            {
-              role: "system",
-              content:
-                "You are a text-to-speech engine. Read the user's text aloud verbatim. Do not add commentary, greetings, or any extra words.",
-            },
-            { role: "user", content: text },
-          ],
-        }),
-      });
-
-      if (!upstream.ok) {
-        const errText = await upstream.text();
-        return res.status(502).json({
-          error: `Upstream ${upstream.status}: ${errText.slice(0, 200)}`,
-        });
-      }
-
-      const data = (await upstream.json()) as {
-        choices?: Array<{
-          message?: { audio?: { data?: string } };
-        }>;
-      };
-      const b64 = data.choices?.[0]?.message?.audio?.data;
-      if (!b64) {
-        return res
-          .status(502)
-          .json({ error: "Upstream returned no audio data" });
-      }
-      const buf = Buffer.from(b64, "base64");
-      res.setHeader("Content-Type", "audio/mpeg");
-      res.setHeader("Content-Length", String(buf.length));
-      res.setHeader("Cache-Control", "no-store");
-      return res.end(buf);
-    } catch (err: unknown) {
-      const e = err as { message?: string };
-      return res
-        .status(502)
-        .json({ error: e?.message || "TTS request failed" });
+    const chunks = splitTtsIntoChunks(text);
+    if (chunks.length === 0) {
+      return res.status(400).json({ error: "Text contained no speakable characters" });
     }
+
+    res.status(200);
+    res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    // Hint to any intermediate proxy not to buffer (nginx etc.) so chunks
+    // reach the client as soon as they're written.
+    res.setHeader("X-Accel-Buffering", "no");
+
+    const writeLine = (obj: Record<string, unknown>): boolean => {
+      if (res.writableEnded || req.destroyed) return false;
+      return res.write(JSON.stringify(obj) + "\n");
+    };
+
+    writeLine({
+      type: "meta",
+      total: chunks.length,
+      chunks: chunks.map((c, i) => ({ i, chars: c.length })),
+    });
+
+    // Worker pool with in-order emission. Workers race for the next
+    // upstream slot via a shared cursor; completed audio is parked in
+    // `pending` and drained in index order so the client can play it
+    // sequentially without a reorder buffer of its own.
+    const pending: (string | null)[] = new Array(chunks.length).fill(null);
+    let nextEmit = 0;
+    let cursor = 0;
+    let failed = false;
+    let clientGone = false;
+    req.on("close", () => {
+      clientGone = true;
+    });
+
+    const worker = async (): Promise<void> => {
+      while (!failed && !clientGone) {
+        const i = cursor++;
+        if (i >= chunks.length) return;
+        try {
+          const b64 = await synthesizeChunk(chunks[i] as string, voice);
+          if (failed || clientGone) return;
+          pending[i] = b64;
+          while (nextEmit < chunks.length && pending[nextEmit] !== null) {
+            const audio = pending[nextEmit] as string;
+            pending[nextEmit] = null;
+            const ok = writeLine({ type: "chunk", i: nextEmit, audio });
+            nextEmit++;
+            if (!ok) return;
+          }
+        } catch (err: unknown) {
+          if (failed) return;
+          failed = true;
+          const msg =
+            err instanceof Error ? err.message : "TTS upstream failed";
+          writeLine({ type: "error", message: msg });
+          return;
+        }
+      }
+    };
+
+    const workerCount = Math.min(TTS_UPSTREAM_CONCURRENCY, chunks.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, () => worker()),
+    );
+
+    if (!failed && !clientGone) {
+      writeLine({ type: "done" });
+    }
+    if (!res.writableEnded) res.end();
+    return;
   },
 );
 
