@@ -83,6 +83,30 @@ export function useConversation() {
     return msg;
   }, []);
 
+  // Append an empty assistant message and return its id. Use with
+  // updateAssistant to render a streaming reply incrementally.
+  const addAssistantPending = useCallback(() => {
+    const id = newId();
+    const msg: ChatMessage = {
+      id,
+      role: "assistant",
+      content: "",
+      timestamp: Date.now(),
+    };
+    setMessages((prev) => [...prev, msg].slice(-MAX_MESSAGES));
+    return id;
+  }, []);
+
+  const updateAssistant = useCallback((id: string, content: string) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === id ? { ...m, content } : m)),
+    );
+  }, []);
+
+  const removeMessage = useCallback((id: string) => {
+    setMessages((prev) => prev.filter((m) => m.id !== id));
+  }, []);
+
   const clear = useCallback(() => {
     setMessages([]);
   }, []);
@@ -116,6 +140,9 @@ export function useConversation() {
     hydrated,
     addUser,
     addAssistant,
+    addAssistantPending,
+    updateAssistant,
+    removeMessage,
     clear,
     exportJson,
     exportMarkdown,

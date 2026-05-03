@@ -135,6 +135,109 @@ function extractSpeakableText(body: string): string | null {
   return trimmed;
 }
 
+// Streaming helpers ---------------------------------------------------------
+
+const SSE_DONE = Symbol("sse-done");
+type StreamText = string | typeof SSE_DONE | null;
+
+// Pull a text delta out of a JSON object emitted by a streaming endpoint.
+// Supports OpenAI-style {choices:[{delta:{content}}]}, Anthropic-style
+// {delta:{text}}, and plain {text|content|response|...} shapes.
+function extractDeltaText(j: unknown): string | null {
+  if (typeof j === "string") return j;
+  if (!j || typeof j !== "object") return null;
+  const obj = j as Record<string, unknown>;
+  const choices = obj["choices"];
+  if (Array.isArray(choices) && choices[0] && typeof choices[0] === "object") {
+    const c0 = choices[0] as Record<string, unknown>;
+    const delta = c0["delta"];
+    if (delta && typeof delta === "object") {
+      const dc = (delta as Record<string, unknown>)["content"];
+      if (typeof dc === "string") return dc;
+    }
+    const msg = c0["message"];
+    if (msg && typeof msg === "object") {
+      const mc = (msg as Record<string, unknown>)["content"];
+      if (typeof mc === "string") return mc;
+    }
+  }
+  const delta = obj["delta"];
+  if (delta && typeof delta === "object") {
+    const dt = (delta as Record<string, unknown>)["text"];
+    if (typeof dt === "string") return dt;
+  }
+  for (const k of [
+    "delta",
+    "text",
+    "content",
+    "response",
+    "message",
+    "reply",
+    "output",
+    "token",
+    "chunk",
+  ] as const) {
+    const v = obj[k];
+    if (typeof v === "string") return v;
+  }
+  return null;
+}
+
+// Parse a single SSE event block (one or more lines, with `data:` prefixes).
+function parseSseEvent(ev: string): StreamText {
+  const lines = ev.split(/\r?\n/);
+  const dataLines: string[] = [];
+  for (const line of lines) {
+    if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).replace(/^ /, ""));
+    } else if (line.startsWith("data: ")) {
+      dataLines.push(line.slice(6));
+    }
+  }
+  if (dataLines.length === 0) return null;
+  const data = dataLines.join("\n");
+  if (!data) return null;
+  if (data === "[DONE]") return SSE_DONE;
+  if (data.startsWith("{") || data.startsWith("[")) {
+    try {
+      return extractDeltaText(JSON.parse(data));
+    } catch {
+      // not JSON — treat as plain text
+    }
+  }
+  return data;
+}
+
+// Parse one NDJSON line, falling back to raw text if not JSON.
+function parseStreamLine(line: string): string | null {
+  const t = line.trim();
+  if (!t) return null;
+  if (t.startsWith("{") || t.startsWith("[")) {
+    try {
+      const v = extractDeltaText(JSON.parse(t));
+      return v;
+    } catch {
+      return t;
+    }
+  }
+  return t;
+}
+
+// Return the index AFTER the last sentence-ending punctuation that is
+// followed by whitespace, or 0 if no usable break exists. Used by the
+// streaming sentence splitter so we only enqueue complete sentences.
+function lastSentenceBreak(buf: string): number {
+  let cut = 0;
+  for (let i = 0; i < buf.length - 1; i++) {
+    const c = buf[i];
+    if (c === "." || c === "!" || c === "?" || c === "…" || c === "\n") {
+      const n = buf[i + 1];
+      if (n === " " || n === "\n" || n === "\t" || n === "\r") cut = i + 1;
+    }
+  }
+  return cut;
+}
+
 function downloadBlob(content: string, filename: string, mime: string) {
   const blob = new Blob([content], { type: `${mime};charset=utf-8` });
   const url = URL.createObjectURL(blob);
@@ -182,6 +285,7 @@ export default function Chat() {
   // TTS engine — only used for chat replies. We don't render the textarea.
   const {
     speakText,
+    enqueueSpeech,
     stop: stopSpeak,
     isPlaying: isSpeaking,
     isSupported: ttsSupported,
@@ -213,19 +317,114 @@ export default function Chat() {
             content: m.content,
           })),
           timestamp: new Date().toISOString(),
+          stream: true,
         };
         const res = await fetch(url, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream, application/x-ndjson, */*",
+          },
           body: JSON.stringify(payload),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const body = await res.text();
-        const speakable = extractSpeakableText(body) || "(empty response)";
-        conv.addAssistant(speakable);
-        if (autoSpeak && ttsSupported) {
-          speakText(speakable);
+        const ct = (res.headers.get("content-type") || "").toLowerCase();
+        const isSse = ct.includes("text/event-stream");
+        const isNdjson =
+          ct.includes("application/x-ndjson") ||
+          ct.includes("application/ndjson") ||
+          ct.includes("application/jsonl");
+        const isPlainStream =
+          ct.includes("text/plain") || ct.startsWith("text/");
+        const canStream = !!res.body && (isSse || isNdjson || isPlainStream);
+
+        if (!canStream) {
+          // Buffered fallback for non-streaming endpoints — preserves
+          // the existing behaviour for any webhook returning JSON.
+          const body = await res.text();
+          const speakable = extractSpeakableText(body) || "(empty response)";
+          conv.addAssistant(speakable);
+          if (autoSpeak && ttsSupported) speakText(speakable);
+          return;
         }
+
+        const assistantId = conv.addAssistantPending();
+        let fullText = "";
+        let speakBuf = "";
+        let spinnerDropped = false;
+
+        const appendText = (chunk: string) => {
+          if (!chunk) return;
+          // Keep the typing dots until real text arrives, then swap to
+          // the streaming bubble so the user never sees an empty card.
+          if (!spinnerDropped) {
+            setThinking(false);
+            spinnerDropped = true;
+          }
+          fullText += chunk;
+          conv.updateAssistant(assistantId, fullText);
+          if (autoSpeak && ttsSupported) {
+            speakBuf += chunk;
+            const cut = lastSentenceBreak(speakBuf);
+            if (cut > 0) {
+              const ready = speakBuf.slice(0, cut).trim();
+              if (ready) enqueueSpeech(ready);
+              speakBuf = speakBuf.slice(cut);
+            }
+          }
+        };
+
+        const reader = res.body!.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        let done = false;
+        while (!done) {
+          const { value, done: rdDone } = await reader.read();
+          if (rdDone) break;
+          buf += decoder.decode(value, { stream: true });
+          if (isSse) {
+            const events = buf.split(/\r?\n\r?\n/);
+            buf = events.pop() ?? "";
+            for (const ev of events) {
+              const t = parseSseEvent(ev);
+              if (t === SSE_DONE) {
+                done = true;
+                break;
+              }
+              if (t) appendText(t);
+            }
+          } else if (isNdjson) {
+            const lines = buf.split(/\r?\n/);
+            buf = lines.pop() ?? "";
+            for (const line of lines) {
+              const t = parseStreamLine(line);
+              if (t) appendText(t);
+            }
+          } else {
+            appendText(buf);
+            buf = "";
+          }
+        }
+        // Flush trailing buffer
+        if (!done && buf) {
+          if (isSse) {
+            const t = parseSseEvent(buf);
+            if (t && t !== SSE_DONE) appendText(t);
+          } else if (isNdjson) {
+            const t = parseStreamLine(buf);
+            if (t) appendText(t);
+          } else {
+            appendText(buf);
+          }
+        }
+        // Speak whatever didn't end on a sentence boundary
+        if (autoSpeak && ttsSupported && speakBuf.trim()) {
+          enqueueSpeech(speakBuf.trim());
+        }
+        if (!fullText.trim()) {
+          conv.updateAssistant(assistantId, "(empty response)");
+        }
+        if (!spinnerDropped) setThinking(false);
       } catch (e) {
         const msg =
           e instanceof Error ? e.message : "Webhook request failed";
@@ -234,7 +433,7 @@ export default function Chat() {
         setThinking(false);
       }
     },
-    [webhookUrl, conv, autoSpeak, ttsSupported, speakText],
+    [webhookUrl, conv, autoSpeak, ttsSupported, speakText, enqueueSpeech],
   );
 
   // Refs let recognition callbacks read the latest "busy" state without

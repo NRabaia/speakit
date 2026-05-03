@@ -15,6 +15,12 @@ export function useSpeech() {
 
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
 
+  // Sentence-by-sentence playback queue for streaming replies.
+  // queueRef is the FIFO of utterances waiting to play; queueActiveRef is
+  // true while any utterance from the queue is in-flight or pending.
+  const queueRef = useRef<SpeechSynthesisUtterance[]>([]);
+  const queueActiveRef = useRef(false);
+
   const selectedVoiceRef = useRef<SpeechSynthesisVoice | null>(null);
   const rateRef = useRef(1);
   const pitchRef = useRef(1);
@@ -41,10 +47,52 @@ export function useSpeech() {
   }, []);
 
   const stop = useCallback(() => {
+    queueRef.current = [];
+    queueActiveRef.current = false;
     window.speechSynthesis.cancel();
     setIsPlaying(false);
     setIsPaused(false);
     setCurrentCharIndex(-1);
+  }, []);
+
+  // Enqueue a sentence (or any text fragment) for sequential playback.
+  // Used by Chat mode to start speaking the assistant's reply as soon as
+  // the first sentence has streamed in, then chain subsequent sentences
+  // without gaps. Safe to call repeatedly; the speechSynthesis engine
+  // handles the dispatch and we drive the next item from onend.
+  const enqueueSpeech = useCallback((textToSpeak: string) => {
+    const trimmed = textToSpeak.trim();
+    if (!trimmed || !("speechSynthesis" in window)) return;
+    const u = new SpeechSynthesisUtterance(trimmed);
+    if (selectedVoiceRef.current) u.voice = selectedVoiceRef.current;
+    u.rate = rateRef.current;
+    u.pitch = pitchRef.current;
+    const advance = () => {
+      const next = queueRef.current.shift();
+      if (next) {
+        window.speechSynthesis.speak(next);
+      } else {
+        queueActiveRef.current = false;
+        setIsPlaying(false);
+        setIsPaused(false);
+      }
+    };
+    u.onend = advance;
+    u.onerror = (e) => {
+      if (e.error !== "canceled") advance();
+    };
+    if (queueActiveRef.current) {
+      queueRef.current.push(u);
+    } else {
+      queueActiveRef.current = true;
+      setIsPlaying(true);
+      setIsPaused(false);
+      window.speechSynthesis.speak(u);
+    }
+  }, []);
+
+  const clearSpeechQueue = useCallback(() => {
+    queueRef.current = [];
   }, []);
 
   // Speak any text immediately, without modifying the main `text` state.
@@ -182,6 +230,8 @@ export function useSpeech() {
     setPitch,
     speak,
     speakText,
+    enqueueSpeech,
+    clearSpeechQueue,
     pause,
     resume,
     stop,
