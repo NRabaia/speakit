@@ -14,11 +14,20 @@ import {
   extractText,
   MAX_FILE_BYTES,
   SUPPORTED_FILE_TYPES,
+  type BookChapter,
 } from "@/lib/extractText";
+
+export interface LoadedBook {
+  bookId: string;
+  title: string;
+  chapters: BookChapter[];
+}
 
 interface Props {
   onLoad: (text: string, source?: string) => void;
   onError?: (message: string) => void;
+  // Fired when an EPUB is loaded so the page can render a chapter selector.
+  onLoadBook?: (book: LoadedBook) => void;
   // Allow Home.tsx to fetch a URL programmatically (for ?url= autoload).
   registerFetchUrl?: (fn: (url: string) => Promise<string | null>) => void;
   // Element ID of the AI Voice Assistant card — used by the audio-file
@@ -40,6 +49,7 @@ type Status =
 export function ReaderMode({
   onLoad,
   onError,
+  onLoadBook,
   registerFetchUrl,
   aiUpgradeAnchorId,
 }: Props) {
@@ -157,6 +167,26 @@ export function ReaderMode({
           setLastSource(file.name);
           return;
         }
+        if (result.kind === "book") {
+          if (result.chapters.length === 0) {
+            reportError("This EPUB has no readable chapters.");
+            return;
+          }
+          const label = `${result.title} · ${result.chapters.length} chapter${result.chapters.length === 1 ? "" : "s"}`;
+          onLoadBook?.({
+            bookId: result.bookId,
+            title: result.title,
+            chapters: result.chapters,
+          });
+          // Even if no onLoadBook handler is wired, still surface the first
+          // chapter so the textarea isn't empty and audio file behaviour is
+          // consistent.
+          if (!onLoadBook) {
+            onLoad(result.chapters[0].text, label);
+          }
+          setLastSource(label);
+          return;
+        }
         if (!result.text.trim()) {
           reportError("This file appears to be empty.");
           return;
@@ -171,7 +201,7 @@ export function ReaderMode({
         setStatus({ kind: "idle" });
       }
     },
-    [onLoad, reportError],
+    [onLoad, onLoadBook, reportError],
   );
 
   // Drag-and-drop handlers — counter approach avoids flicker on child enter/leave.
@@ -225,7 +255,7 @@ export function ReaderMode({
         Add content
         <span className="ml-auto flex items-center gap-2 font-mono normal-case tracking-normal text-[10px] text-muted-foreground/70">
           <span className="hidden sm:inline">
-            drop a file · pdf · docx · txt · md · audio · url
+            drop a file · pdf · docx · epub · txt · md · audio · url
           </span>
           <ChevronDown
             className={`w-3.5 h-3.5 transition-transform ${

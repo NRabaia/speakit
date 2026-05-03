@@ -7,7 +7,7 @@ import { useAiRecognition } from "@/hooks/useAiRecognition";
 import { useHistory } from "@/hooks/useHistory";
 import { HistoryPanel } from "@/components/HistoryPanel";
 import { ReadingHighlighter } from "@/components/ReadingHighlighter";
-import { ReaderMode } from "@/components/ReaderMode";
+import { ReaderMode, type LoadedBook } from "@/components/ReaderMode";
 import { VoiceAssistant } from "@/components/VoiceAssistant";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -21,6 +21,7 @@ import {
   Mic, MicOff, Copy, Check, Webhook, Zap, ChevronDown,
   Languages, Trash2, Download, Send, Volume2, Keyboard,
   Sparkles, Loader2, MessageSquare, Clock, FileText,
+  BookOpen, ChevronLeft, ChevronRight,
 } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -711,10 +712,94 @@ export default function Home() {
       confirmedTextRef.current = loaded;
       setText(loaded);
       setInterimText("");
+      // Loading non-book content (txt/pdf/docx/url) clears any previously
+      // open book so the chapter navigator can't act on unrelated text.
+      setCurrentBook(null);
+      setCurrentChapterIdx(0);
       if (source) showToast("info", `Loaded "${source}"`);
     },
     [setText, showToast],
   );
+
+  // EPUB book state — chapter selector + per-book reading position memory.
+  const [currentBook, setCurrentBook] = useState<LoadedBook | null>(null);
+  const [currentChapterIdx, setCurrentChapterIdx] = useState(0);
+
+  const bookPositionKey = (id: string) =>
+    `speakit:book:${id.replace(/[^a-zA-Z0-9:_-]/g, "_")}`;
+
+  const loadChapter = useCallback(
+    (book: LoadedBook, idx: number) => {
+      const safeIdx = Math.max(0, Math.min(idx, book.chapters.length - 1));
+      const chapter = book.chapters[safeIdx];
+      if (!chapter) return;
+      setCurrentChapterIdx(safeIdx);
+      const header = `${book.title} — ${chapter.title}`;
+      const body = `${header}\n\n${chapter.text}`;
+      confirmedTextRef.current = body;
+      setText(body);
+      setInterimText("");
+      try {
+        localStorage.setItem(bookPositionKey(book.bookId), String(safeIdx));
+      } catch {
+        // localStorage may be disabled; non-fatal
+      }
+    },
+    [setText],
+  );
+
+  const handleReaderLoadBook = useCallback(
+    (book: LoadedBook) => {
+      setCurrentBook(book);
+      let startIdx = 0;
+      try {
+        const stored = localStorage.getItem(bookPositionKey(book.bookId));
+        if (stored != null) {
+          const n = parseInt(stored, 10);
+          if (Number.isFinite(n) && n >= 0 && n < book.chapters.length) {
+            startIdx = n;
+          }
+        }
+      } catch {
+        // localStorage may be disabled
+      }
+      loadChapter(book, startIdx);
+      const resumeNote =
+        startIdx > 0
+          ? ` · resumed at "${book.chapters[startIdx].title}"`
+          : "";
+      showToast(
+        "info",
+        `Loaded "${book.title}" (${book.chapters.length} chapter${book.chapters.length === 1 ? "" : "s"})${resumeNote}`,
+      );
+    },
+    [loadChapter, showToast],
+  );
+
+  const handleChapterChange = useCallback(
+    (value: string) => {
+      if (!currentBook) return;
+      const idx = parseInt(value, 10);
+      if (!Number.isFinite(idx)) return;
+      loadChapter(currentBook, idx);
+    },
+    [currentBook, loadChapter],
+  );
+
+  const handlePrevChapter = useCallback(() => {
+    if (!currentBook) return;
+    loadChapter(currentBook, currentChapterIdx - 1);
+  }, [currentBook, currentChapterIdx, loadChapter]);
+
+  const handleNextChapter = useCallback(() => {
+    if (!currentBook) return;
+    loadChapter(currentBook, currentChapterIdx + 1);
+  }, [currentBook, currentChapterIdx, loadChapter]);
+
+  const handleCloseBook = useCallback(() => {
+    setCurrentBook(null);
+    setCurrentChapterIdx(0);
+  }, []);
 
   // Format ms → "HH:MM:SS,mmm" for SRT or "HH:MM:SS.mmm" for VTT
   const formatTimestamp = (ms: number, sep: "," | ".") => {
@@ -980,9 +1065,93 @@ export default function Home() {
         <ReaderMode
           onLoad={handleReaderLoad}
           onError={(msg) => showToast("err", msg)}
+          onLoadBook={handleReaderLoadBook}
           registerFetchUrl={registerReaderFetchUrl}
           aiUpgradeAnchorId="ai-upgrade-anchor"
         />
+
+        {currentBook && (
+          <div
+            className="bg-card border rounded-2xl p-4 space-y-3"
+            data-testid="book-navigator"
+          >
+            <div className="flex items-center gap-2 flex-wrap">
+              <BookOpen className="w-4 h-4 text-primary shrink-0" />
+              <span
+                className="text-sm font-semibold truncate flex-1 min-w-0"
+                title={currentBook.title}
+                data-testid="book-title"
+              >
+                {currentBook.title}
+              </span>
+              <span className="text-xs text-muted-foreground font-mono">
+                {currentChapterIdx + 1} / {currentBook.chapters.length}
+              </span>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={handleCloseBook}
+                className="h-7 rounded-full text-xs"
+                data-testid="book-close"
+              >
+                Close
+              </Button>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handlePrevChapter}
+                disabled={currentChapterIdx <= 0}
+                className="rounded-xl gap-1 h-9"
+                data-testid="book-prev-chapter"
+                aria-label="Previous chapter"
+              >
+                <ChevronLeft className="w-4 h-4" />
+                Prev
+              </Button>
+              <div className="flex-1 min-w-0">
+                <Select
+                  value={String(currentChapterIdx)}
+                  onValueChange={handleChapterChange}
+                >
+                  <SelectTrigger
+                    className="h-9 rounded-xl"
+                    data-testid="book-chapter-select"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {currentBook.chapters.map((ch, i) => (
+                      <SelectItem
+                        key={ch.id || i}
+                        value={String(i)}
+                        data-testid={`book-chapter-option-${i}`}
+                      >
+                        {i + 1}. {ch.title}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleNextChapter}
+                disabled={currentChapterIdx >= currentBook.chapters.length - 1}
+                className="rounded-xl gap-1 h-9"
+                data-testid="book-next-chapter"
+                aria-label="Next chapter"
+              >
+                Next
+                <ChevronRight className="w-4 h-4" />
+              </Button>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Reading position is saved per book in your browser.
+            </p>
+          </div>
+        )}
 
         {/* Text Area */}
         <div className="space-y-3">

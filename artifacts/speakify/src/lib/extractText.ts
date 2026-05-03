@@ -1,9 +1,21 @@
-// Browser-side text extraction for txt/md/pdf/docx; flags audio files
+// Browser-side text extraction for txt/md/pdf/docx/epub; flags audio files
 // for the AI Whisper upgrade flow.
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
+export interface BookChapter {
+  id: string;
+  title: string;
+  text: string;
+}
+
 export type ExtractResult =
   | { kind: "text"; title: string; text: string }
+  | {
+      kind: "book";
+      title: string;
+      bookId: string;
+      chapters: BookChapter[];
+    }
   | { kind: "audio"; title: string; mime: string }
   | { kind: "error"; message: string };
 
@@ -48,6 +60,8 @@ function stripHtml(src: string): string {
 }
 const PDF_EXTS = /\.pdf$/i;
 const DOCX_EXTS = /\.docx$/i;
+const EPUB_EXTS = /\.epub$/i;
+const KINDLE_EXTS = /\.(mobi|azw3?|kfx|prc)$/i;
 const AUDIO_EXTS = /\.(mp3|wav|m4a|webm|ogg|oga|flac|aac)$/i;
 
 function baseName(name: string): string {
@@ -146,9 +160,213 @@ async function extractPdf(file: File): Promise<ExtractResult> {
   return { kind: "text", title: title || baseName(file.name), text: combined };
 }
 
+function joinPath(dir: string, href: string): string {
+  if (!href) return dir;
+  // EPUB hrefs may include "../" — resolve them against dir.
+  const parts = (dir + href).split("/");
+  const out: string[] = [];
+  for (const p of parts) {
+    if (p === "" || p === ".") continue;
+    if (p === "..") out.pop();
+    else out.push(p);
+  }
+  return out.join("/");
+}
+
+function dirOf(path: string): string {
+  const i = path.lastIndexOf("/");
+  return i === -1 ? "" : path.substring(0, i + 1);
+}
+
+function cleanXhtmlText(doc: Document): string {
+  for (const el of Array.from(doc.querySelectorAll("script, style"))) {
+    el.remove();
+  }
+  const body = doc.body || doc.documentElement;
+  const raw = body?.textContent || "";
+  return raw
+    .replace(/[ \t]+/g, " ")
+    .replace(/[ \t]*\n[ \t]*/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+async function extractEpub(file: File): Promise<ExtractResult> {
+  let JSZipMod: typeof import("jszip");
+  try {
+    JSZipMod = (await import("jszip")).default;
+  } catch {
+    return { kind: "error", message: "Failed to load EPUB parser" };
+  }
+
+  let zip: import("jszip");
+  try {
+    zip = await JSZipMod.loadAsync(await file.arrayBuffer());
+  } catch {
+    return {
+      kind: "error",
+      message: "This EPUB file is corrupted or not a valid zip archive.",
+    };
+  }
+
+  const readFile = (path: string) =>
+    zip.file(path)?.async("string") ?? Promise.resolve(undefined);
+  const parser = new DOMParser();
+
+  const containerXml = await readFile("META-INF/container.xml");
+  if (!containerXml) {
+    return {
+      kind: "error",
+      message: "Invalid EPUB: missing META-INF/container.xml",
+    };
+  }
+  const containerDoc = parser.parseFromString(containerXml, "application/xml");
+  const rootfile = containerDoc.getElementsByTagName("rootfile")[0];
+  const opfPath = rootfile?.getAttribute("full-path");
+  if (!opfPath) {
+    return { kind: "error", message: "Invalid EPUB: no rootfile declared" };
+  }
+
+  const opfXml = await readFile(opfPath);
+  if (!opfXml) {
+    return {
+      kind: "error",
+      message: "Invalid EPUB: cannot read package document",
+    };
+  }
+  const opfDoc = parser.parseFromString(opfXml, "application/xml");
+  const opfDir = dirOf(opfPath);
+
+  // Title and stable identifier
+  const titleEl = opfDoc.getElementsByTagNameNS("*", "title")[0];
+  const title =
+    titleEl?.textContent?.trim() || baseName(file.name) || "Untitled book";
+  const idEl = opfDoc.getElementsByTagNameNS("*", "identifier")[0];
+  const bookId = (idEl?.textContent?.trim() || `epub:${title}`).slice(0, 200);
+
+  // Manifest: id -> { href (relative to OPF), mediaType, properties }
+  const manifest = new Map<
+    string,
+    { href: string; mediaType: string; properties: string }
+  >();
+  for (const item of Array.from(opfDoc.getElementsByTagName("item"))) {
+    const id = item.getAttribute("id");
+    const href = item.getAttribute("href");
+    const mediaType = item.getAttribute("media-type") || "";
+    const properties = item.getAttribute("properties") || "";
+    if (id && href) {
+      manifest.set(id, { href: joinPath(opfDir, href), mediaType, properties });
+    }
+  }
+
+  // Spine: ordered itemref idrefs
+  const spineRefs: string[] = [];
+  for (const ir of Array.from(opfDoc.getElementsByTagName("itemref"))) {
+    const idref = ir.getAttribute("idref");
+    const linear = ir.getAttribute("linear");
+    if (idref && linear !== "no") spineRefs.push(idref);
+  }
+  if (spineRefs.length === 0) {
+    return { kind: "error", message: "EPUB has no readable spine items" };
+  }
+
+  // Chapter titles from EPUB3 nav, falling back to EPUB2 NCX.
+  const titleByHref = new Map<string, string>();
+  const navItem = Array.from(manifest.values()).find((m) =>
+    m.properties.split(/\s+/).includes("nav"),
+  );
+  if (navItem) {
+    const navXml = await readFile(navItem.href);
+    if (navXml) {
+      const navDoc = parser.parseFromString(navXml, "application/xhtml+xml");
+      const navDir = dirOf(navItem.href);
+      for (const a of Array.from(navDoc.getElementsByTagName("a"))) {
+        const aHref = a.getAttribute("href");
+        const aText = a.textContent?.trim();
+        if (aHref && aText) {
+          const cleanHref = aHref.split("#")[0];
+          if (!cleanHref) continue;
+          const full = joinPath(navDir, cleanHref);
+          if (!titleByHref.has(full)) titleByHref.set(full, aText);
+        }
+      }
+    }
+  }
+  if (titleByHref.size === 0) {
+    const spine = opfDoc.getElementsByTagName("spine")[0];
+    const ncxId = spine?.getAttribute("toc");
+    const ncxItem =
+      (ncxId && manifest.get(ncxId)) ||
+      Array.from(manifest.values()).find(
+        (m) => m.mediaType === "application/x-dtbncx+xml",
+      );
+    if (ncxItem) {
+      const ncxXml = await readFile(ncxItem.href);
+      if (ncxXml) {
+        const ncxDoc = parser.parseFromString(ncxXml, "application/xml");
+        const ncxDir = dirOf(ncxItem.href);
+        for (const np of Array.from(ncxDoc.getElementsByTagName("navPoint"))) {
+          const text = np.getElementsByTagName("text")[0]?.textContent?.trim();
+          const content = np
+            .getElementsByTagName("content")[0]
+            ?.getAttribute("src");
+          if (text && content) {
+            const cleanHref = content.split("#")[0];
+            if (!cleanHref) continue;
+            const full = joinPath(ncxDir, cleanHref);
+            if (!titleByHref.has(full)) titleByHref.set(full, text);
+          }
+        }
+      }
+    }
+  }
+
+  // Load each spine chapter and extract its text.
+  const chapters: BookChapter[] = [];
+  for (const idref of spineRefs) {
+    const m = manifest.get(idref);
+    if (!m) continue;
+    const xhtml = await readFile(m.href);
+    if (!xhtml) continue;
+    let doc: Document;
+    try {
+      doc = parser.parseFromString(xhtml, "application/xhtml+xml");
+      // Some publishers ship malformed XHTML — fall back to HTML parsing.
+      if (doc.getElementsByTagName("parsererror").length > 0) {
+        doc = parser.parseFromString(xhtml, "text/html");
+      }
+    } catch {
+      doc = parser.parseFromString(xhtml, "text/html");
+    }
+    const text = cleanXhtmlText(doc);
+    if (!text) continue;
+    const chapterTitle =
+      titleByHref.get(m.href) || `Chapter ${chapters.length + 1}`;
+    chapters.push({ id: idref, title: chapterTitle, text });
+  }
+
+  if (chapters.length === 0) {
+    return {
+      kind: "error",
+      message: "No readable chapter text found in this EPUB.",
+    };
+  }
+  return { kind: "book", title, bookId, chapters };
+}
+
 export async function extractText(file: File): Promise<ExtractResult> {
   const name = file.name || "file";
 
+  if (EPUB_EXTS.test(name) || file.type === "application/epub+zip") {
+    return extractEpub(file);
+  }
+  if (KINDLE_EXTS.test(name)) {
+    return {
+      kind: "error",
+      message:
+        "Kindle formats (.mobi, .azw, .azw3) aren't supported directly. Convert to EPUB first — Calibre is a free desktop tool that does this.",
+    };
+  }
   if (PDF_EXTS.test(name) || file.type === "application/pdf") {
     return extractPdf(file);
   }
@@ -172,7 +390,7 @@ export async function extractText(file: File): Promise<ExtractResult> {
   }
   return {
     kind: "error",
-    message: `Unsupported file type "${name.split(".").pop()}". Use .txt, .md, .pdf, .docx, or an audio file.`,
+    message: `Unsupported file type "${name.split(".").pop()}". Use .txt, .md, .pdf, .docx, .epub, or an audio file.`,
   };
 }
 
@@ -187,6 +405,7 @@ export const SUPPORTED_FILE_TYPES = [
   ".htm",
   ".pdf",
   ".docx",
+  ".epub",
   ".mp3",
   ".wav",
   ".m4a",
