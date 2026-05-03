@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 export type ChatRole = "user" | "assistant";
 export interface ChatMessage {
@@ -140,13 +140,24 @@ export function useConversation() {
     threads: [],
   });
   const [hydrated, setHydrated] = useState(false);
+  // Mirror of the latest store so synchronous helpers (e.g. ensuring an
+  // active thread exists before adding a message) can read state without
+  // relying on the React commit cycle.
+  const storeRef = useRef<ThreadStore>({
+    version: 2,
+    activeId: null,
+    threads: [],
+  });
 
   useEffect(() => {
-    setStore(readStore());
+    const initial = readStore();
+    storeRef.current = initial;
+    setStore(initial);
     setHydrated(true);
   }, []);
 
   useEffect(() => {
+    storeRef.current = store;
     if (hydrated) writeStore(store);
   }, [store, hydrated]);
 
@@ -156,59 +167,64 @@ export function useConversation() {
   );
   const messages = activeThread?.messages ?? [];
 
-  // Mutate a thread by id, bumping its updatedAt. Falls back to creating a
-  // new "Conversation 1" thread when the store is empty (typical first-use
-  // path: user dictates without explicitly creating a thread first).
-  const patchActive = useCallback(
-    (mut: (t: ChatThread) => ChatThread): string | null => {
-      let touchedId: string | null = null;
-      setStore((prev) => {
-        let threads = prev.threads;
-        let activeId = prev.activeId;
-        if (!activeId || !threads.some((t) => t.id === activeId)) {
-          const t = makeThread("Conversation 1");
-          threads = [...threads, t];
-          activeId = t.id;
-        }
-        threads = threads.map((t) => {
-          if (t.id !== activeId) return t;
-          const next = mut(t);
-          touchedId = next.id;
-          return { ...next, updatedAt: Date.now() };
-        });
-        return { ...prev, threads, activeId };
-      });
-      return touchedId;
-    },
-    [],
-  );
-
-  // Mutate a specific thread by id. Used by the streaming path to anchor
-  // assistant chunks to the thread that originated the request, so a user
-  // switching threads mid-response doesn't strand the streamed reply.
+  // Mutate a specific thread by id. Used by every message op so the target
+  // thread is decided synchronously by the caller, never inside a setState
+  // updater (which can lag behind under React batching).
   const patchThread = useCallback(
     (threadId: string, mut: (t: ChatThread) => ChatThread) => {
+      const now = Date.now();
+      const cur = storeRef.current;
+      storeRef.current = {
+        ...cur,
+        threads: cur.threads.map((t) =>
+          t.id === threadId ? { ...mut(t), updatedAt: now } : t,
+        ),
+      };
       setStore((prev) => ({
         ...prev,
         threads: prev.threads.map((t) =>
-          t.id === threadId ? { ...mut(t), updatedAt: Date.now() } : t,
+          t.id === threadId ? { ...mut(t), updatedAt: now } : t,
         ),
       }));
     },
     [],
   );
 
+  // Synchronously ensure an active thread exists and return its id. Auto-
+  // creates "Conversation 1" on first use so message ops never have to
+  // wait for a React commit before knowing where to write.
+  const ensureActiveThread = useCallback((): string => {
+    const cur = storeRef.current;
+    if (cur.activeId && cur.threads.some((t) => t.id === cur.activeId)) {
+      return cur.activeId;
+    }
+    const t = makeThread("Conversation 1");
+    storeRef.current = {
+      ...cur,
+      threads: [...cur.threads, t],
+      activeId: t.id,
+    };
+    setStore((prev) => {
+      if (prev.activeId && prev.threads.some((x) => x.id === prev.activeId)) {
+        return prev;
+      }
+      return { ...prev, threads: [...prev.threads, t], activeId: t.id };
+    });
+    return t.id;
+  }, []);
+
   const addUser = useCallback(
     (content: string): { msg: ChatMessage; threadId: string } | null => {
       const trimmed = content.trim();
       if (!trimmed) return null;
+      const threadId = ensureActiveThread();
       const msg: ChatMessage = {
         id: newId(),
         role: "user",
         content: trimmed,
         timestamp: Date.now(),
       };
-      const threadId = patchActive((t) => {
+      patchThread(threadId, (t) => {
         const nextMessages = [...t.messages, msg].slice(-MAX_MESSAGES);
         const title =
           t.title === "New conversation" || t.title.startsWith("Conversation ")
@@ -216,29 +232,29 @@ export function useConversation() {
             : t.title;
         return { ...t, messages: nextMessages, title };
       });
-      if (!threadId) return null;
       return { msg, threadId };
     },
-    [patchActive],
+    [ensureActiveThread, patchThread],
   );
 
   const addAssistant = useCallback(
     (content: string) => {
       const trimmed = content.trim();
       if (!trimmed) return null;
+      const threadId = ensureActiveThread();
       const msg: ChatMessage = {
         id: newId(),
         role: "assistant",
         content: trimmed,
         timestamp: Date.now(),
       };
-      patchActive((t) => ({
+      patchThread(threadId, (t) => ({
         ...t,
         messages: [...t.messages, msg].slice(-MAX_MESSAGES),
       }));
       return msg;
     },
-    [patchActive],
+    [ensureActiveThread, patchThread],
   );
 
   const addAssistantTo = useCallback(
@@ -263,7 +279,8 @@ export function useConversation() {
   const addAssistantPending = useCallback((): {
     id: string;
     threadId: string;
-  } | null => {
+  } => {
+    const threadId = ensureActiveThread();
     const id = newId();
     const msg: ChatMessage = {
       id,
@@ -271,13 +288,12 @@ export function useConversation() {
       content: "",
       timestamp: Date.now(),
     };
-    const threadId = patchActive((t) => ({
+    patchThread(threadId, (t) => ({
       ...t,
       messages: [...t.messages, msg].slice(-MAX_MESSAGES),
     }));
-    if (!threadId) return null;
     return { id, threadId };
-  }, [patchActive]);
+  }, [ensureActiveThread, patchThread]);
 
   // Thread-scoped pending message: anchors a streaming reply to a specific
   // thread regardless of which thread the user has selected by the time the
@@ -302,12 +318,14 @@ export function useConversation() {
 
   const updateAssistant = useCallback(
     (id: string, content: string) => {
-      patchActive((t) => ({
+      const threadId = storeRef.current.activeId;
+      if (!threadId) return;
+      patchThread(threadId, (t) => ({
         ...t,
         messages: t.messages.map((m) => (m.id === id ? { ...m, content } : m)),
       }));
     },
-    [patchActive],
+    [patchThread],
   );
 
   // Thread-scoped variant: write to a specific thread regardless of the
@@ -324,12 +342,14 @@ export function useConversation() {
 
   const removeMessage = useCallback(
     (id: string) => {
-      patchActive((t) => ({
+      const threadId = storeRef.current.activeId;
+      if (!threadId) return;
+      patchThread(threadId, (t) => ({
         ...t,
         messages: t.messages.filter((m) => m.id !== id),
       }));
     },
-    [patchActive],
+    [patchThread],
   );
 
   const removeMessageIn = useCallback(
@@ -344,8 +364,10 @@ export function useConversation() {
 
   // Clear the messages of the active thread without deleting the thread.
   const clear = useCallback(() => {
-    patchActive((t) => ({ ...t, messages: [] }));
-  }, [patchActive]);
+    const threadId = storeRef.current.activeId;
+    if (!threadId) return;
+    patchThread(threadId, (t) => ({ ...t, messages: [] }));
+  }, [patchThread]);
 
   // Thread CRUD ------------------------------------------------------------
 
