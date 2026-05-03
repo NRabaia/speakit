@@ -224,10 +224,8 @@ function gateRequest(
   return null;
 }
 
-// Sentence-aware chunker used by the streaming TTS pipeline. Capping each
-// chunk near ~280 chars keeps first-byte latency around 1–2s while
-// remaining short enough that several chunks can be synthesized in
-// parallel within the proxy's per-call latency budget.
+// Sentence-aware chunker for the streaming TTS pipeline. ~280 chars
+// keeps first-byte latency in the ~1–2s range.
 const TTS_CHUNK_MAX_CHARS = 280;
 const TTS_UPSTREAM_CONCURRENCY = 3;
 function splitTtsIntoChunks(text: string, max = TTS_CHUNK_MAX_CHARS): string[] {
@@ -290,25 +288,15 @@ async function synthesizeChunk(text: string, voice: string): Promise<string> {
 }
 
 // POST /api/tts — Premium text-to-speech via OpenAI.
-// Body: { text, voice }. Streams NDJSON so playback can begin within ~1s
-// for long passages instead of waiting for the entire MP3 to be rendered.
-//
-// Wire format: one JSON object per line.
+// Body: { text, voice }. Streams NDJSON (one JSON object per line):
 //   {"type":"meta","total":N,"chunks":[{"i":0,"chars":123}, …]}
 //   {"type":"chunk","i":0,"audio":"<base64 mp3>"}
-//   …
-//   {"type":"done"}
-//   {"type":"error","message":"…"}   (terminal; no further chunks)
+//   {"type":"done"}    OR    {"type":"error","message":"…"}
 //
-// Implementation notes: the Replit AI integrations proxy does NOT expose
-// /audio/speech and refuses true streamed MP3 (audio.format:"mp3" + stream
-// returns "Supported values are: 'pcm16'"), and we don't ship an ffmpeg
-// transcoder for PCM16→MP3. So we approximate streaming by chunking the
-// input, synthesizing chunks via gpt-audio chat completions with bounded
-// upstream concurrency, and emitting them in order as they finish. From
-// the rate limiter's perspective each /api/tts call is ONE request,
-// regardless of how many upstream chunks it ends up making, so long
-// passages don't burn through the per-IP TTS bucket.
+// One /api/tts call = one rate-limit slot regardless of how many
+// upstream synthesis calls the server makes (the proxy doesn't expose
+// /audio/speech and refuses streamed MP3, so we chunk + bounded-
+// concurrency-synthesize via gpt-audio).
 router.post(
   "/tts",
   expressJson({ limit: "256kb" }),
@@ -339,26 +327,15 @@ router.post(
     res.status(200);
     res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
     res.setHeader("Cache-Control", "no-store");
-    // Hint to any intermediate proxy not to buffer (nginx etc.) so chunks
-    // reach the client as soon as they're written.
     res.setHeader("X-Accel-Buffering", "no");
 
-    // Track real client disconnects via the response-side 'close' event.
-    // The request-side 'close' fires as soon as the request body is fully
-    // received (Express has already buffered/parsed the JSON), which would
-    // immediately mark the client as gone and short-circuit every chunk
-    // write below.
+    // res-side 'close' is the only reliable client-disconnect signal
+    // here — req-side 'close' fires as soon as the body parser finishes.
     let clientGone = false;
     res.on("close", () => {
       if (!res.writableEnded) clientGone = true;
     });
 
-    // writeLine returns true unless the client has gone away. We
-    // intentionally do NOT bail on res.write's high-water-mark return
-    // value (false just means "queued, awaiting drain") nor on
-    // req.destroyed (Express's body parser destroys the request stream
-    // as soon as the JSON body is fully consumed, which would otherwise
-    // short-circuit every chunk write).
     const writeLine = (obj: Record<string, unknown>): boolean => {
       if (res.writableEnded || clientGone) return false;
       res.write(JSON.stringify(obj) + "\n");
@@ -371,10 +348,8 @@ router.post(
       chunks: chunks.map((c, i) => ({ i, chars: c.length })),
     });
 
-    // Worker pool with in-order emission. Workers race for the next
-    // upstream slot via a shared cursor; completed audio is parked in
-    // `pending` and drained in index order so the client can play it
-    // sequentially without a reorder buffer of its own.
+    // Worker pool with in-order emission via a shared cursor + reorder
+    // buffer.
     const pending: (string | null)[] = new Array(chunks.length).fill(null);
     let nextEmit = 0;
     let cursor = 0;
