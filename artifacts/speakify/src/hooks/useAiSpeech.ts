@@ -17,18 +17,15 @@ interface UseAiSpeechOptions {
   onError?: (msg: string) => void;
 }
 
-// Premium TTS over a single NDJSON stream. The server orchestrates
-// chunking + upstream synthesis so one playback = one /api/tts call
-// (regardless of chunk count) and the per-IP rate limiter doesn't
-// penalize long passages. The hook plays each chunk's MP3 sequentially
-// via a single <audio> element and concatenates blobs into a single
-// download URL once all chunks have arrived.
+// Premium TTS over a single NDJSON stream from /api/tts. The server
+// orchestrates chunking + upstream synthesis so one playback = one
+// rate-limit slot. The hook plays each chunk's MP3 sequentially via a
+// single <audio> element and concatenates blobs into a download URL
+// once all chunks have arrived.
 
 interface PlaySession {
   total: number;
   blobs: (Blob | null)[];
-  // One promise per chunk, resolved as the chunk's blob arrives over
-  // the NDJSON stream. The playback driver awaits these in index order.
   blobPromises: Promise<Blob>[];
   resolvers: Array<{
     resolve: (b: Blob) => void;
@@ -36,15 +33,18 @@ interface PlaySession {
   }>;
   activeUrl: string | null;
   playIdx: number;
+  // Tracks user-initiated pause that spans chunk boundaries. The audio
+  // element alone can't represent "paused between chunks" because the
+  // previous chunk has ended and there is no element-level paused state.
+  userPaused: boolean;
   aborted: boolean;
   ctrl: AbortController;
 }
 
 function base64ToBlob(b64: string, type: string): Blob {
   const bin = atob(b64);
-  const len = bin.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return new Blob([bytes], { type });
 }
 
@@ -69,8 +69,8 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
     onErrorRef.current = onError;
   }, [onError]);
 
-  // Forward declaration so the audio element's onended handler (set up
-  // once in ensureAudio) can call into the latest playNext closure.
+  // Forward declaration so the audio element's onended (set up once in
+  // ensureAudio) can call into the latest playNext closure.
   const playNextRef = useRef<() => void>(() => {});
 
   const ensureAudio = useCallback((): HTMLAudioElement => {
@@ -82,9 +82,8 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
         setIsPaused(false);
       };
       a.onpause = () => {
-        // Natural end-of-chunk also fires pause; differentiate via
-        // a.ended so user-initiated pauses can flip to the paused state
-        // while end-of-chunk lets onended advance silently.
+        // End-of-chunk also fires pause; let onended advance instead of
+        // flipping to the paused UI state.
         if (!a.ended) {
           setIsPlaying(false);
           setIsPaused(true);
@@ -107,19 +106,9 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
     const s = sessionRef.current;
     if (s) {
       s.aborted = true;
-      try {
-        s.ctrl.abort();
-      } catch {
-        // ignore
-      }
-      // Resolve any pending chunk promises with a rejection so awaiters
-      // can bail out promptly.
+      s.ctrl.abort();
       for (const r of s.resolvers) {
-        try {
-          r.reject(new Error("aborted"));
-        } catch {
-          // already settled
-        }
+        r.reject(new Error("aborted"));
       }
       if (s.activeUrl) {
         URL.revokeObjectURL(s.activeUrl);
@@ -137,14 +126,11 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
 
   const stop = useCallback(() => {
     teardownSession(false);
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.removeAttribute("src");
-      try {
-        audioRef.current.load();
-      } catch {
-        // ignore
-      }
+    const a = audioRef.current;
+    if (a) {
+      a.pause();
+      a.removeAttribute("src");
+      a.load();
     }
     setIsPlaying(false);
     setIsPaused(false);
@@ -152,11 +138,29 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
   }, [teardownSession]);
 
   const pause = useCallback(() => {
+    const s = sessionRef.current;
+    if (s) s.userPaused = true;
     audioRef.current?.pause();
+    // If we're sitting between chunks (audio.ended) the element-level
+    // pause is a no-op, so reflect the state in the UI directly.
+    if (audioRef.current?.ended) {
+      setIsPlaying(false);
+      setIsPaused(true);
+    }
   }, []);
 
   const resume = useCallback(() => {
-    audioRef.current?.play().catch(() => {
+    const s = sessionRef.current;
+    if (s) s.userPaused = false;
+    const a = audioRef.current;
+    if (!a) return;
+    if (a.ended || !a.src) {
+      // Paused between chunks — kick the playback driver to start the
+      // chunk that was deferred while paused.
+      playNextRef.current();
+      return;
+    }
+    a.play().catch(() => {
       onErrorRef.current?.("Could not resume — tap Play to retry");
     });
   }, []);
@@ -177,6 +181,7 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
         resolvers: [],
         activeUrl: null,
         playIdx: 0,
+        userPaused: false,
         aborted: false,
         ctrl,
       };
@@ -185,18 +190,8 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
       const failSession = (msg: string) => {
         if (session.aborted) return;
         session.aborted = true;
-        try {
-          ctrl.abort();
-        } catch {
-          // ignore
-        }
-        for (const r of session.resolvers) {
-          try {
-            r.reject(new Error(msg));
-          } catch {
-            // already settled
-          }
-        }
+        ctrl.abort();
+        for (const r of session.resolvers) r.reject(new Error(msg));
         if (sessionRef.current === session) {
           setIsLoading(false);
           setIsPlaying(false);
@@ -205,21 +200,19 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
         onErrorRef.current?.(msg);
       };
 
-      // Playback driver — awaits chunk[idx]'s blob, swaps it into the
-      // audio element and plays. Re-entered from the audio element's
-      // onended event for chunks 1..N.
+      // Awaits chunk[idx]'s blob, swaps it into the audio element and
+      // plays. Re-entered from onended (via playNextRef) for chunks 1..N
+      // and from resume() when paused between chunks.
       const playChunk = async (idx: number): Promise<void> => {
         if (session.aborted || sessionRef.current !== session) return;
+        if (session.total > 0 && idx >= session.total) {
+          setIsPlaying(false);
+          setIsPaused(false);
+          return;
+        }
         if (idx >= session.blobPromises.length) {
-          // Stream may not have advertised this chunk yet; if the stream
-          // ended (total set) and idx >= total, we're done.
-          if (session.total > 0 && idx >= session.total) {
-            setIsPlaying(false);
-            setIsPaused(false);
-            return;
-          }
-          // Otherwise wait briefly for meta/chunks to arrive. This path
-          // should be rare because meta is the first message.
+          // Meta hasn't been parsed yet; meta is the first NDJSON line so
+          // this only happens during a brief race at startup.
           await new Promise((r) => setTimeout(r, 50));
           return playChunk(idx);
         }
@@ -230,6 +223,14 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
           return;
         }
         if (session.aborted || sessionRef.current !== session) return;
+        // If the user paused while this chunk was loading, hold off
+        // starting it. resume() will call playChunk again.
+        if (session.userPaused) {
+          setIsPlaying(false);
+          setIsPaused(true);
+          setIsLoading(false);
+          return;
+        }
         const newUrl = URL.createObjectURL(blob);
         const prevUrl = session.activeUrl;
         session.activeUrl = newUrl;
@@ -251,15 +252,28 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
 
       playNextRef.current = () => {
         const s = sessionRef.current;
-        if (!s || s !== session) {
+        if (!s || s !== session || s.aborted) {
           setIsPlaying(false);
           setIsPaused(false);
           return;
         }
-        s.playIdx += 1;
+        // Only advance the index when we actually finished playing a
+        // chunk. resume() also calls playNextRef when paused between
+        // chunks, but in that case the previous chunk already advanced
+        // playIdx via onended — we just need to resume on the same
+        // index. Differentiate by checking whether the audio element
+        // ended (advance) vs. simply paused (resume in place).
+        const a = audioRef.current;
+        const advance = a?.ended ?? true;
+        if (advance) s.playIdx += 1;
         if (s.total > 0 && s.playIdx >= s.total) {
           setIsPlaying(false);
           setIsPaused(false);
+          return;
+        }
+        if (s.userPaused) {
+          setIsPlaying(false);
+          setIsPaused(true);
           return;
         }
         void playChunk(s.playIdx);
@@ -288,7 +302,7 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
               const data = await res.json();
               if (data?.error) errMsg = String(data.error);
             } catch {
-              // ignore
+              // upstream did not return JSON
             }
           }
           failSession(errMsg);
@@ -299,9 +313,6 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
           return;
         }
 
-        // Drain the NDJSON stream. Kick off chunk-0 playback as soon as
-        // its message arrives so audio starts within ~1s of the first
-        // upstream completion.
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buf = "";
@@ -359,16 +370,13 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
           } else if (msg["type"] === "error") {
             failSession(String(msg["message"] || "TTS upstream failed"));
           } else if (msg["type"] === "done") {
-            // Server signaled completion. If somehow we never got any
-            // chunks, surface an error.
             if (session.total === 0) {
               failSession("TTS stream ended before any audio arrived");
             }
           }
         };
 
-        while (true) {
-          if (session.aborted) break;
+        while (!session.aborted) {
           const { done, value } = await reader.read();
           if (value) buf += decoder.decode(value, { stream: true });
           if (done) {
@@ -394,7 +402,7 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
           try {
             handleMessage(JSON.parse(tail));
           } catch {
-            // ignore
+            // ignore trailing partial line
           }
         }
       } catch (err: unknown) {
@@ -407,7 +415,6 @@ export function useAiSpeech({ voice, rate, onError }: UseAiSpeechOptions) {
     [voice, stop, ensureAudio],
   );
 
-  // Cleanup on unmount: abort the in-flight stream and revoke any URLs.
   useEffect(() => {
     return () => {
       teardownSession(true);

@@ -343,9 +343,26 @@ router.post(
     // reach the client as soon as they're written.
     res.setHeader("X-Accel-Buffering", "no");
 
+    // Track real client disconnects via the response-side 'close' event.
+    // The request-side 'close' fires as soon as the request body is fully
+    // received (Express has already buffered/parsed the JSON), which would
+    // immediately mark the client as gone and short-circuit every chunk
+    // write below.
+    let clientGone = false;
+    res.on("close", () => {
+      if (!res.writableEnded) clientGone = true;
+    });
+
+    // writeLine returns true unless the client has gone away. We
+    // intentionally do NOT bail on res.write's high-water-mark return
+    // value (false just means "queued, awaiting drain") nor on
+    // req.destroyed (Express's body parser destroys the request stream
+    // as soon as the JSON body is fully consumed, which would otherwise
+    // short-circuit every chunk write).
     const writeLine = (obj: Record<string, unknown>): boolean => {
-      if (res.writableEnded || req.destroyed) return false;
-      return res.write(JSON.stringify(obj) + "\n");
+      if (res.writableEnded || clientGone) return false;
+      res.write(JSON.stringify(obj) + "\n");
+      return true;
     };
 
     writeLine({
@@ -362,10 +379,6 @@ router.post(
     let nextEmit = 0;
     let cursor = 0;
     let failed = false;
-    let clientGone = false;
-    req.on("close", () => {
-      clientGone = true;
-    });
 
     const worker = async (): Promise<void> => {
       while (!failed && !clientGone) {
@@ -378,9 +391,8 @@ router.post(
           while (nextEmit < chunks.length && pending[nextEmit] !== null) {
             const audio = pending[nextEmit] as string;
             pending[nextEmit] = null;
-            const ok = writeLine({ type: "chunk", i: nextEmit, audio });
+            if (!writeLine({ type: "chunk", i: nextEmit, audio })) return;
             nextEmit++;
-            if (!ok) return;
           }
         } catch (err: unknown) {
           if (failed) return;
