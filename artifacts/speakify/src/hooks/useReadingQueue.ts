@@ -1,11 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import type { BookChapter } from "@/lib/extractText";
 
-// Reading queue: lightweight "read it later" list of articles + books that
-// the user has loaded via Reader Mode. Persisted in localStorage so the
-// queue survives reloads and offline use. Keep payloads bounded so the
-// browser's ~5MB localStorage budget doesn't blow up.
-
 export interface QueuedBook {
   bookId: string;
   title: string;
@@ -14,25 +9,22 @@ export interface QueuedBook {
 
 export type QueueItem = {
   id: string;
-  source: string; // URL or file name
-  title: string; // human-readable label
+  source: string;
+  title: string;
   addedAt: number;
   lastReadAt: number;
-  // Resume position. For articles this is the character offset of the next
-  // word to speak. For books this is unused (chapter position is tracked
-  // separately under `speakit:book:<bookId>`).
   resumeChar: number;
 } & (
   | { kind: "article"; text: string }
   | { kind: "book"; book: QueuedBook }
 );
 
+export type AddOutcome =
+  | { ok: true; id: string }
+  | { ok: false; reason: "empty" | "quota" };
+
 const STORAGE_KEY = "speakify-queue";
 const MAX_ITEMS = 50;
-// Per-item soft cap (~1.5MB) so a single huge EPUB can't crowd everything
-// else out of localStorage. Larger payloads are still queued but truncated
-// in storage; the original text in the textarea is unaffected.
-const MAX_PAYLOAD_CHARS = 1_500_000;
 
 function isQueueItem(v: unknown): v is QueueItem {
   if (!v || typeof v !== "object") return false;
@@ -69,48 +61,29 @@ function readFromStorage(): QueueItem[] {
   }
 }
 
-function writeToStorage(items: QueueItem[]) {
-  if (typeof window === "undefined") return;
-  // Try writing; on quota errors, drop oldest items until it fits.
+// Try to write the full list; on quota failure, drop oldest entries (queue
+// is newest-first) until it fits. Returns true on success, false if even
+// the smallest non-empty payload couldn't be persisted.
+function tryWriteToStorage(items: QueueItem[]): boolean {
+  if (typeof window === "undefined") return true;
+  if (items.length === 0) {
+    try {
+      window.localStorage.removeItem(STORAGE_KEY);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   let attempt = items.slice();
-  for (let i = 0; i < 5 && attempt.length > 0; i++) {
+  while (attempt.length > 0) {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(attempt));
-      return;
+      return true;
     } catch {
-      attempt = attempt.slice(0, Math.max(1, attempt.length - 5));
+      attempt = attempt.slice(0, attempt.length - 1);
     }
   }
-  // Final fallback: clear stored queue rather than crashing.
-  try {
-    window.localStorage.removeItem(STORAGE_KEY);
-  } catch {
-    // ignore
-  }
-}
-
-function truncateForStorage(item: QueueItem): QueueItem {
-  if (item.kind === "article") {
-    if (item.text.length > MAX_PAYLOAD_CHARS) {
-      return { ...item, text: item.text.slice(0, MAX_PAYLOAD_CHARS) };
-    }
-    return item;
-  }
-  // For books, trim each chapter's text proportionally if the total would
-  // overflow.
-  const total = item.book.chapters.reduce((n, c) => n + c.text.length, 0);
-  if (total <= MAX_PAYLOAD_CHARS) return item;
-  const scale = MAX_PAYLOAD_CHARS / total;
-  return {
-    ...item,
-    book: {
-      ...item.book,
-      chapters: item.book.chapters.map((c) => ({
-        ...c,
-        text: c.text.slice(0, Math.max(200, Math.floor(c.text.length * scale))),
-      })),
-    },
-  };
+  return false;
 }
 
 function dedupeKey(item: QueueItem): string {
@@ -124,9 +97,6 @@ function makeId(): string {
 
 export function useReadingQueue() {
   const [queue, setQueue] = useState<QueueItem[]>([]);
-  // Pending resume hint surfaced to the page when an item is loaded that
-  // has a non-zero saved position. The page can show a "Resume" button
-  // that speaks from the saved offset. Cleared after consumption.
   const [pendingResume, setPendingResume] = useState<{
     queueId: string;
     resumeChar: number;
@@ -139,16 +109,36 @@ export function useReadingQueue() {
     setQueue(initial);
   }, []);
 
-  const persist = useCallback((next: QueueItem[]) => {
-    queueRef.current = next;
-    setQueue(next);
-    writeToStorage(next);
-  }, []);
+  // Apply an in-memory update first, then attempt to persist. If the
+  // persisted form had to drop items to fit quota, narrow in-memory
+  // state to the persisted subset so storage and UI stay consistent.
+  // If persistence failed entirely (single item too large), restore the
+  // previous in-memory queue so we don't pretend the add succeeded.
+  const persistOrRollback = useCallback(
+    (next: QueueItem[]): "ok" | "quota" => {
+      const prior = queueRef.current;
+      queueRef.current = next;
+      setQueue(next);
+      const ok = tryWriteToStorage(next);
+      if (!ok) {
+        queueRef.current = prior;
+        setQueue(prior);
+        return "quota";
+      }
+      const stored = readFromStorage();
+      if (stored.length !== next.length) {
+        queueRef.current = stored;
+        setQueue(stored);
+      }
+      return "ok";
+    },
+    [],
+  );
 
   const addArticle = useCallback(
-    (input: { source: string; title: string; text: string }): string | null => {
+    (input: { source: string; title: string; text: string }): AddOutcome => {
       const text = input.text;
-      if (!text.trim()) return null;
+      if (!text.trim()) return { ok: false, reason: "empty" };
       const stamp = Date.now();
       const incoming: QueueItem = {
         id: makeId(),
@@ -160,19 +150,19 @@ export function useReadingQueue() {
         kind: "article",
         text,
       };
-      const stored = truncateForStorage(incoming);
       const key = dedupeKey(incoming);
       const filtered = queueRef.current.filter((q) => dedupeKey(q) !== key);
-      const next = [stored, ...filtered].slice(0, MAX_ITEMS);
-      persist(next);
-      return incoming.id;
+      const next = [incoming, ...filtered].slice(0, MAX_ITEMS);
+      const result = persistOrRollback(next);
+      if (result === "quota") return { ok: false, reason: "quota" };
+      return { ok: true, id: incoming.id };
     },
-    [persist],
+    [persistOrRollback],
   );
 
   const addBook = useCallback(
-    (input: { source: string; book: QueuedBook }): string | null => {
-      if (!input.book.chapters.length) return null;
+    (input: { source: string; book: QueuedBook }): AddOutcome => {
+      if (!input.book.chapters.length) return { ok: false, reason: "empty" };
       const stamp = Date.now();
       const incoming: QueueItem = {
         id: makeId(),
@@ -184,18 +174,16 @@ export function useReadingQueue() {
         kind: "book",
         book: input.book,
       };
-      const stored = truncateForStorage(incoming);
       const key = dedupeKey(incoming);
       const filtered = queueRef.current.filter((q) => dedupeKey(q) !== key);
-      const next = [stored, ...filtered].slice(0, MAX_ITEMS);
-      persist(next);
-      return incoming.id;
+      const next = [incoming, ...filtered].slice(0, MAX_ITEMS);
+      const result = persistOrRollback(next);
+      if (result === "quota") return { ok: false, reason: "quota" };
+      return { ok: true, id: incoming.id };
     },
-    [persist],
+    [persistOrRollback],
   );
 
-  // Update resume position + lastReadAt for an item. No-op when the item
-  // doesn't exist (it may have been removed from another tab).
   const updateProgress = useCallback(
     (id: string, resumeChar: number) => {
       const cur = queueRef.current;
@@ -206,9 +194,9 @@ export function useReadingQueue() {
       if (existing.resumeChar === safe) return;
       const next = cur.slice();
       next[idx] = { ...existing, resumeChar: safe, lastReadAt: Date.now() };
-      persist(next);
+      persistOrRollback(next);
     },
-    [persist],
+    [persistOrRollback],
   );
 
   const touchLastRead = useCallback(
@@ -218,25 +206,23 @@ export function useReadingQueue() {
       if (idx === -1) return;
       const next = cur.slice();
       next[idx] = { ...cur[idx], lastReadAt: Date.now() };
-      persist(next);
+      persistOrRollback(next);
     },
-    [persist],
+    [persistOrRollback],
   );
 
   const removeItem = useCallback(
     (id: string) => {
       const next = queueRef.current.filter((q) => q.id !== id);
-      persist(next);
+      persistOrRollback(next);
     },
-    [persist],
+    [persistOrRollback],
   );
 
   const clear = useCallback(() => {
-    persist([]);
-  }, [persist]);
+    persistOrRollback([]);
+  }, [persistOrRollback]);
 
-  // Find the existing queue id for a given source/bookId so the page can
-  // associate the active item without re-adding it.
   const findArticleId = useCallback((source: string): string | null => {
     const found = queueRef.current.find(
       (q) => q.kind === "article" && q.source === source,

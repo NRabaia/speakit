@@ -183,19 +183,11 @@ export default function Home() {
     requestResume,
     clearPendingResume,
   } = useReadingQueue();
-  // Which queue item the textarea/player is currently associated with —
-  // used to attribute resume-position updates to the right entry.
+  // Active queue item the player is reading; resume base is the absolute
+  // char offset Resume started from so slice-relative boundary events can
+  // be translated back to absolute positions before persisting.
   const [activeQueueId, setActiveQueueId] = useState<string | null>(null);
-  // Absolute char offset that resume playback started at. When the user
-  // hits "Resume", we speak text.slice(resumeChar) so boundary events
-  // come back relative to the slice — this base puts them back into the
-  // article's absolute coordinate space before persisting.
   const activeResumeBaseRef = useRef(0);
-  // Snapshot of the active queue item's full text. The progress effect
-  // only writes when the currently-spoken utterance is the suffix of
-  // this text starting at activeResumeBaseRef — that way unrelated
-  // speakText() calls (webhook responses, postMessage, ?text= autoplay)
-  // don't corrupt the queued article's saved position.
   const activeQueueTextRef = useRef<string>("");
   const [origin, setOrigin] = useState("");
 
@@ -403,8 +395,8 @@ export default function Home() {
 
   const handleSpeak = useCallback(() => {
     addToHistory(text);
-    // Full-text play resets the absolute resume base back to 0 so the
-    // progress effect saves correct positions even after a prior Resume.
+    // Full-text play resets the resume base so a subsequent Resume
+    // doesn't double-offset.
     activeResumeBaseRef.current = 0;
     activeQueueTextRef.current = text;
     if (aiVoice) {
@@ -492,9 +484,7 @@ export default function Home() {
       confirmedTextRef.current = selected;
       setText(selected);
       setInterimText("");
-      // Switching to a free-form history entry detaches us from any
-      // active queue item — otherwise resume tracking would clobber the
-      // wrong entry.
+      // Detach from any active queue item.
       setActiveQueueId(null);
       activeResumeBaseRef.current = 0;
       activeQueueTextRef.current = "";
@@ -503,17 +493,12 @@ export default function Home() {
     [setText, clearPendingResume],
   );
 
-  // Persist the currently-spoken character index against the active
-  // queue item so progress survives reloads. Word-boundary events fire
-  // ~3-5×/sec; this is light enough to write through without throttling.
-  // Two safeguards prevent stale-data corruption flagged in code review:
-  //   1. Only write when the utterance text actually matches the active
-  //      queue item's text (suffix at activeResumeBaseRef). Otherwise an
-  //      unrelated speakText() call (webhook reply, postMessage, etc.)
-  //      would clobber the saved position.
-  //   2. Add activeResumeBaseRef so resumed playback (which is fed a
-  //      *slice* starting at resumeChar) saves *absolute* positions
-  //      instead of regressing to near-zero.
+  // Persist resume position only while the boundary events belong to the
+  // active queue item. Two guards prevent stale-data writes: the spoken
+  // text must equal the item's suffix starting at the resume base, and
+  // the slice-relative charIndex is shifted back to absolute coordinates.
+  // Note: AI voice playback doesn't fire boundary events here, so resume
+  // tracking is currently free-voice only.
   useEffect(() => {
     if (!activeQueueId) return;
     if (currentCharIndex < 0) return;
@@ -536,8 +521,7 @@ export default function Home() {
       confirmedTextRef.current = e.target.value;
       setText(e.target.value);
       setInterimText("");
-      // Manual typing detaches us from the active queue item — the saved
-      // resume position no longer maps onto the new text.
+      // Manual typing detaches the active queue item.
       if (activeQueueId) setActiveQueueId(null);
       activeResumeBaseRef.current = 0;
       activeQueueTextRef.current = "";
@@ -786,31 +770,36 @@ export default function Home() {
       confirmedTextRef.current = loaded;
       setText(loaded);
       setInterimText("");
-      // Loading non-book content (txt/pdf/docx/url) clears any previously
-      // open book so the chapter navigator can't act on unrelated text.
+      // Loading non-book content clears any open book so the chapter
+      // navigator can't act on unrelated text.
       setCurrentBook(null);
       setCurrentChapterIdx(0);
-      // Save (or refresh) the article in the listening queue and mark it
-      // as the active item so resume position updates are attributed to
-      // it. Prefer the canonical source URL as the dedupe key so two
-      // visits of the same article collapse to one entry even when the
-      // human-readable label differs.
+      // Prefer canonical URL as dedupe key so revisits collapse even
+      // when the display label differs.
       const displayLabel = source ?? "Pasted article";
       const dedupeKey = sourceUrl ?? displayLabel;
       const title = (loaded.split("\n", 1)[0] || displayLabel).slice(0, 200);
       const existingId = findArticleId(dedupeKey);
-      const newId = addArticleToQueue({
+      const outcome = addArticleToQueue({
         source: dedupeKey,
         title,
         text: loaded,
       });
-      const id = newId ?? existingId;
-      setActiveQueueId(id);
+      if (outcome.ok) {
+        setActiveQueueId(outcome.id);
+      } else if (outcome.reason === "quota") {
+        setActiveQueueId(existingId);
+        showToast(
+          "err",
+          "Article too large to save to your listening queue. It will play this session but won't persist.",
+        );
+      } else {
+        setActiveQueueId(existingId);
+      }
       activeResumeBaseRef.current = 0;
       activeQueueTextRef.current = loaded;
-      // Fresh load → no pending resume hint; user starts from the top.
       clearPendingResume();
-      if (source) showToast("info", `Loaded "${source}"`);
+      if (source && outcome.ok) showToast("info", `Loaded "${source}"`);
     },
     [setText, showToast, addArticleToQueue, findArticleId, clearPendingResume],
   );
@@ -858,12 +847,11 @@ export default function Home() {
         // localStorage may be disabled
       }
       loadChapter(book, startIdx);
-      // Mirror the book into the listening queue so it can be reopened
-      // without re-uploading the source file. Chapter resume continues to
-      // live in `speakit:book:<bookId>` so re-loading restores the page.
+      // Mirror into the queue; chapter resume continues to live in
+      // `speakit:book:<bookId>` so re-loading restores the page.
       const sourceLabel = `${book.title} (EPUB)`;
       const existingId = findBookId(book.bookId);
-      const newId = addBookToQueue({
+      const outcome = addBookToQueue({
         source: sourceLabel,
         book: {
           bookId: book.bookId,
@@ -871,11 +859,20 @@ export default function Home() {
           chapters: book.chapters,
         },
       });
-      setActiveQueueId(newId ?? existingId);
+      if (outcome.ok) {
+        setActiveQueueId(outcome.id);
+      } else if (outcome.reason === "quota") {
+        setActiveQueueId(existingId);
+        showToast(
+          "err",
+          "Book too large to save to your listening queue. It will play this session but won't persist.",
+        );
+      } else {
+        setActiveQueueId(existingId);
+      }
       activeResumeBaseRef.current = 0;
-      // Books speak one chapter at a time, so the active-text snapshot
-      // is the chapter body (with the same header prefix loadChapter
-      // adds) rather than the whole book.
+      // Books speak one chapter at a time; track the chapter body that
+      // loadChapter put into the textarea (with the same header prefix).
       activeQueueTextRef.current = `${book.title} — ${book.chapters[startIdx].title}\n\n${book.chapters[startIdx].text}`;
       clearPendingResume();
       const resumeNote =
@@ -908,13 +905,9 @@ export default function Home() {
       setCurrentBook(null);
       setCurrentChapterIdx(0);
       setActiveQueueId(item.id);
-      // Default to absolute base 0 — pressing Resume below will bump
-      // it to item.resumeChar before issuing the sliced utterance.
       activeResumeBaseRef.current = 0;
       activeQueueTextRef.current = item.text;
       touchQueueItem(item.id);
-      // If there's a saved position, surface a Resume button so the user
-      // can pick up where they left off without re-listening from the top.
       requestResume(item.id, item.resumeChar);
       showToast("info", `Loaded "${item.title}"`);
     },
@@ -937,8 +930,6 @@ export default function Home() {
     const start = Math.min(Math.max(0, pendingResume.resumeChar), cur.length);
     const remainder = cur.slice(start);
     if (remainder.trim()) {
-      // Record the absolute offset so the progress effect can re-add it
-      // to the slice-relative charIndex coming back from boundary events.
       activeResumeBaseRef.current = start;
       activeQueueTextRef.current = cur;
       speakText(remainder);

@@ -24,9 +24,8 @@ export interface LoadedBook {
 }
 
 interface Props {
-  // sourceUrl is the canonical URL (when fetched from the web) used by
-  // the listening queue for dedupe; for local files it's omitted and the
-  // display label/filename serves as the key.
+  // sourceUrl is the canonical URL when fetched from the web (used for
+  // queue dedupe); omitted for local files.
   onLoad: (text: string, source?: string, sourceUrl?: string) => void;
   onError?: (message: string) => void;
   // Fired when an EPUB is loaded so the page can render a chapter selector.
@@ -42,9 +41,8 @@ const API_BASE = `${import.meta.env.BASE_URL}api`.replace(/\/+/g, "/");
 const READER_ENDPOINT = `${API_BASE}/reader/fetch`;
 const READER_STATUS_ENDPOINT = `${API_BASE}/reader/status`;
 
-// Kindle formats are intentionally listed so users can pick one and
-// receive the friendly "convert to EPUB first" guidance instead of the
-// browser silently filtering them out.
+// Kindle formats are listed so picking one surfaces the convert-to-EPUB
+// guidance instead of being silently filtered out.
 const ACCEPT_ATTR =
   SUPPORTED_FILE_TYPES.join(",") +
   ",.mobi,.azw,.azw3,.kfx,.prc,text/*,audio/*";
@@ -132,8 +130,6 @@ export function ReaderMode({
         }
         const title = String(data.title || "").trim();
         const text = title ? `${title}\n\n${body}` : body;
-        // Pass the canonical URL so the listening queue can dedupe by it
-        // even when two visits return slightly different display labels.
         onLoad(text, label, trimmed);
         setLastSource(label);
         return text;
