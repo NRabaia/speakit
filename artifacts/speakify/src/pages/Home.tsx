@@ -17,6 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useTheme } from "@/components/ThemeProvider";
 import {
   Play, Pause, Square, Moon, Sun, LinkIcon, AlertCircle,
@@ -1210,8 +1211,9 @@ export default function Home() {
           </div>
         </header>
 
-        {/* CTA shown when a premium toggle is on but the OpenAI integration
-            is not provisioned on the server. */}
+        {/* Page-level CTA only fires when stored settings had a premium toggle
+            on from a previous session before the integration was removed. The
+            in-card notice (notice-ai-missing) is the primary explainer. */}
         {(aiVoice || aiDictation) && aiAvailable === false && (
           <div
             className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm flex items-start gap-3"
@@ -1220,10 +1222,10 @@ export default function Home() {
             <Sparkles className="w-4 h-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
             <div className="space-y-1.5 flex-1 min-w-0">
               <p className="font-semibold">
-                Premium AI is enabled, but the OpenAI integration isn't set up on this server.
+                Premium AI was enabled, but the OpenAI integration isn't set up on this server.
               </p>
               <p className="text-muted-foreground">
-                Add the OpenAI integration in the Replit sidebar (Tools → Integrations → OpenAI), then refresh this page. Until then, premium Play and high-accuracy dictation will fail.
+                Premium Play and high-accuracy dictation will fail until the integration is added. Switch back to the free engines to keep working.
               </p>
             </div>
             <Button
@@ -1354,15 +1356,35 @@ export default function Home() {
               {!micUnsupported && aiRec.status !== "unsupported" && (
                 <div
                   className="flex items-center gap-2 text-xs text-muted-foreground"
-                  title="Use OpenAI Whisper for accurate transcription — works in Firefox & Safari"
+                  title={
+                    aiAvailable === false
+                      ? "Add the OpenAI integration to enable"
+                      : "Use OpenAI Whisper for accurate transcription — works in Firefox & Safari"
+                  }
                 >
                   <Sparkles className="w-3 h-3 text-primary" />
                   <span>High-accuracy</span>
-                  <Switch
-                    checked={aiDictation}
-                    onCheckedChange={setAiDictation}
-                    data-testid="switch-ai-dictation"
-                  />
+                  {aiAvailable === false ? (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span className="inline-flex" data-testid="tooltip-ai-dictation-disabled">
+                          <Switch
+                            checked={false}
+                            disabled
+                            data-testid="switch-ai-dictation"
+                            aria-label="High-accuracy dictation — unavailable"
+                          />
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent>Add the OpenAI integration to enable</TooltipContent>
+                    </Tooltip>
+                  ) : (
+                    <Switch
+                      checked={aiDictation}
+                      onCheckedChange={setAiDictation}
+                      data-testid="switch-ai-dictation"
+                    />
+                  )}
                 </div>
               )}
               {/* Auto-copy toggle */}
@@ -1688,12 +1710,28 @@ export default function Home() {
               className="flex items-start gap-3 cursor-pointer flex-1 min-w-[260px]"
               data-testid="label-ai-voice-toggle"
             >
-              <Switch
-                checked={aiVoice}
-                onCheckedChange={setAiVoice}
-                data-testid="switch-ai-voice"
-                className="mt-0.5"
-              />
+              {aiAvailable === false ? (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="mt-0.5 inline-flex" data-testid="tooltip-ai-voice-disabled">
+                      <Switch
+                        checked={false}
+                        disabled
+                        data-testid="switch-ai-voice"
+                        aria-label="Premium voices (AI) — unavailable"
+                      />
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>Add the OpenAI integration to enable</TooltipContent>
+                </Tooltip>
+              ) : (
+                <Switch
+                  checked={aiVoice}
+                  onCheckedChange={setAiVoice}
+                  data-testid="switch-ai-voice"
+                  className="mt-0.5"
+                />
+              )}
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2 text-sm font-medium">
                   <Sparkles className="w-3.5 h-3.5 text-primary" />
@@ -1702,6 +1740,15 @@ export default function Home() {
                 <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
                   Natural-sounding OpenAI voices, MP3 download, and consistent quality across browsers. Uses your Replit AI credits.
                 </p>
+                {aiAvailable === false && (
+                  <p
+                    className="text-xs text-amber-700 dark:text-amber-400 mt-2 leading-relaxed"
+                    data-testid="notice-ai-missing"
+                  >
+                    To enable, add the <strong>OpenAI integration</strong> in the Replit sidebar
+                    (Tools → Integrations → OpenAI), then refresh this page.
+                  </p>
+                )}
               </div>
             </label>
           </div>
