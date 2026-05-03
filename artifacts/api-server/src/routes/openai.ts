@@ -502,6 +502,15 @@ router.post("/stt", async (req, res) => {
     upload.fields["language"] ||
     "";
 
+  // When the caller wants word-level timing for karaoke-style subtitles, we
+  // switch upstream to whisper-1 (the only model in this proxy that reliably
+  // supports timestamp_granularities=word + verbose_json) and pass through
+  // the per-word array. Default mode keeps the snappier gpt-4o-mini path.
+  const wantsWords =
+    req.query["words"] === "1" ||
+    upload.fields["words"] === "1" ||
+    upload.fields["words"] === "true";
+
   try {
     // Forward to OpenAI as standard multipart. Buffer→Uint8Array copy keeps
     // the File constructor happy under TS's strict ArrayBuffer narrowing.
@@ -510,8 +519,14 @@ router.post("/stt", async (req, res) => {
     const fd = new FormData();
     const file = new File([bytes], upload.filename, { type: upload.mimeType });
     fd.set("file", file);
-    fd.set("model", "gpt-4o-mini-transcribe");
-    fd.set("response_format", "json");
+    if (wantsWords) {
+      fd.set("model", "whisper-1");
+      fd.set("response_format", "verbose_json");
+      fd.append("timestamp_granularities[]", "word");
+    } else {
+      fd.set("model", "gpt-4o-mini-transcribe");
+      fd.set("response_format", "json");
+    }
     if (langHint && langHint.length <= 8) fd.set("language", langHint);
 
     const upstream = await fetch(`${BASE_URL}/audio/transcriptions`, {
@@ -526,8 +541,31 @@ router.post("/stt", async (req, res) => {
         error: `Upstream ${upstream.status}: ${errText.slice(0, 200)}`,
       });
     }
-    const data = (await upstream.json()) as { text?: string; language?: string };
-    return res.json({ text: data.text || "", language: data.language || "" });
+    const data = (await upstream.json()) as {
+      text?: string;
+      language?: string;
+      words?: Array<{ word?: string; start?: number; end?: number }>;
+    };
+    // Normalise the words array to a stable {text, start, end} shape (seconds)
+    // and drop entries that lack a usable timing pair.
+    const words = Array.isArray(data.words)
+      ? data.words
+          .filter(
+            (w): w is { word: string; start: number; end: number } =>
+              !!w &&
+              typeof w.word === "string" &&
+              typeof w.start === "number" &&
+              typeof w.end === "number" &&
+              isFinite(w.start) &&
+              isFinite(w.end),
+          )
+          .map((w) => ({ text: w.word, start: w.start, end: w.end }))
+      : [];
+    return res.json({
+      text: data.text || "",
+      language: data.language || "",
+      words,
+    });
   } catch (err: unknown) {
     const e = err as { message?: string };
     return res.status(502).json({ error: e?.message || "STT request failed" });

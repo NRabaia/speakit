@@ -212,6 +212,102 @@ test.describe("Timestamped transcripts & subtitle export", () => {
     await expect(page.getByTestId("input-text")).toHaveValue("alpha bravo");
   });
 
+  test("Per-word .srt / .vtt exports stay disabled until a segment carries word timing", async ({
+    page,
+  }) => {
+    await installSpeechRecognitionMock(page);
+    await page.goto("/");
+    await startMicAndDictate(page, ["plain segment"]);
+    await page.getByTestId("button-mic-toggle").click();
+
+    // Free engine path → no words → karaoke menu items must be disabled.
+    await page.getByTestId("button-download-menu").click();
+    await expect(
+      page.getByTestId("menuitem-download-words-srt"),
+    ).toHaveAttribute("data-disabled", "");
+    await expect(
+      page.getByTestId("menuitem-download-words-vtt"),
+    ).toHaveAttribute("data-disabled", "");
+    // Close the menu before mutating storage.
+    await page.keyboard.press("Escape");
+
+    // Seed a segment with word-level timing as if the premium path produced
+    // it, then reload so Home picks up the persisted shape.
+    await page.evaluate(() => {
+      const payload = {
+        segments: [
+          {
+            text: "hello world",
+            startMs: 0,
+            endMs: 1200,
+            words: [
+              { text: "hello", startMs: 0, endMs: 500 },
+              { text: "world", startMs: 600, endMs: 1200 },
+            ],
+          },
+        ],
+        sessionStartIso: new Date().toISOString(),
+        text: "hello world",
+      };
+      window.localStorage.setItem(
+        "speakit:segments:v1",
+        JSON.stringify(payload),
+      );
+    });
+    await page.reload();
+
+    // Per-word menu items now enabled — export both and verify content.
+    await page.getByTestId("button-download-menu").click();
+    await expect(
+      page.getByTestId("menuitem-download-words-srt"),
+    ).not.toHaveAttribute("data-disabled", "");
+
+    const [srtDownload] = await Promise.all([
+      page.waitForEvent("download"),
+      page.getByTestId("menuitem-download-words-srt").click(),
+    ]);
+    expect(srtDownload.suggestedFilename()).toMatch(/\.words\.srt$/);
+    const srtChunks: Buffer[] = [];
+    for await (const c of await srtDownload.createReadStream())
+      srtChunks.push(c as Buffer);
+    const srtBody = Buffer.concat(srtChunks).toString("utf8");
+    // One cue per word — first cue is "hello", second is "world".
+    expect(srtBody).toMatch(
+      /1\n00:00:00,000 --> 00:00:00,500\nhello\n\n2\n00:00:00,600 --> 00:00:01,200\nworld\n/,
+    );
+
+    await page.getByTestId("button-download-menu").click();
+    const [vttDownload] = await Promise.all([
+      page.waitForEvent("download"),
+      page.getByTestId("menuitem-download-words-vtt").click(),
+    ]);
+    expect(vttDownload.suggestedFilename()).toMatch(/\.words\.vtt$/);
+    const vttChunks: Buffer[] = [];
+    for await (const c of await vttDownload.createReadStream())
+      vttChunks.push(c as Buffer);
+    const vttBody = Buffer.concat(vttChunks).toString("utf8");
+    expect(vttBody.startsWith("WEBVTT")).toBe(true);
+    expect(vttBody).toContain("00:00:00.000 --> 00:00:00.500\nhello");
+    expect(vttBody).toContain("00:00:00.600 --> 00:00:01.200\nworld");
+
+    // The chunk-level .json export should also surface the per-word array.
+    await page.getByTestId("button-download-menu").click();
+    const [jsonDownload] = await Promise.all([
+      page.waitForEvent("download"),
+      page.getByTestId("menuitem-download-json").click(),
+    ]);
+    const jsonChunks: Buffer[] = [];
+    for await (const c of await jsonDownload.createReadStream())
+      jsonChunks.push(c as Buffer);
+    const parsed = JSON.parse(Buffer.concat(jsonChunks).toString("utf8")) as {
+      segments: Array<{ words?: Array<{ text: string }> }>;
+    };
+    expect(parsed.segments[0].words?.map((w) => w.text)).toEqual([
+      "hello",
+      "world",
+    ]);
+  });
+
   test("Delete button removes a segment and updates the export", async ({
     page,
   }) => {

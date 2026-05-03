@@ -305,7 +305,14 @@ export default function Home() {
   // measured against *active* dictation time (pauses are excluded so cues line
   // up with the spoken audio). Persisted in localStorage so reloads survive.
   const [transcriptSegments, setTranscriptSegments] = useState<
-    Array<{ text: string; startMs: number; endMs: number }>
+    Array<{
+      text: string;
+      startMs: number;
+      endMs: number;
+      // Optional per-word timing (premium dictation only). When present each
+      // entry carries session-relative ms for tighter karaoke-style cues.
+      words?: Array<{ text: string; startMs: number; endMs: number }>;
+    }>
   >([]);
   // sessionStartMsRef holds a `performance.now()` value; we shift it forward
   // by the duration of every pause so `now - sessionStart` always equals the
@@ -323,7 +330,12 @@ export default function Home() {
 
   const SEGMENTS_STORAGE_KEY = "speakit:segments:v1";
   type StoredSegments = {
-    segments: Array<{ text: string; startMs: number; endMs: number }>;
+    segments: Array<{
+      text: string;
+      startMs: number;
+      endMs: number;
+      words?: Array<{ text: string; startMs: number; endMs: number }>;
+    }>;
     sessionStartIso: string | null;
     text?: string;
   };
@@ -681,7 +693,12 @@ export default function Home() {
 
   // On every finalized STT chunk: auto-copy + auto-fire webhook + emit postMessage
   const handleFinalTranscript = useCallback(
-    (chunk: string, chunkStartAbsMs?: number, chunkEndAbsMs?: number) => {
+    (
+      chunk: string,
+      chunkStartAbsMs?: number,
+      chunkEndAbsMs?: number,
+      words?: Array<{ text: string; startMs: number; endMs: number }>,
+    ) => {
       const fullText = confirmedTextRef.current;
 
       // Record timestamped segment for subtitle export. The recognition hook
@@ -702,9 +719,33 @@ export default function Home() {
         lastSegmentEndMsRef.current = endMs;
         const trimmed = chunk.trim();
         if (trimmed) {
+          // Convert word ms (absolute performance.now) → session-relative,
+          // then clamp into [startMs, endMs] so per-word cues never escape
+          // their parent segment's bracket. Drop empties + sort defensively.
+          const sessionWords = words
+            ?.map((w) => ({
+              text: w.text,
+              startMs: Math.max(
+                startMs,
+                Math.min(endMs, w.startMs - sessionStart),
+              ),
+              endMs: Math.max(
+                startMs,
+                Math.min(endMs, w.endMs - sessionStart),
+              ),
+            }))
+            .filter((w) => w.text.trim().length > 0 && w.endMs > w.startMs)
+            .sort((a, b) => a.startMs - b.startMs);
           setTranscriptSegments((prev) => [
             ...prev,
-            { text: trimmed, startMs, endMs },
+            {
+              text: trimmed,
+              startMs,
+              endMs,
+              ...(sessionWords && sessionWords.length
+                ? { words: sessionWords }
+                : {}),
+            },
           ]);
         }
       }
@@ -758,11 +799,17 @@ export default function Home() {
 
   // Premium dictation only emits final transcripts (Whisper has no interim
   // results) — feed them through the same chunk handler so auto-copy /
-  // webhook firing / postMessage all keep working.
+  // webhook firing / postMessage all keep working. Word-level timing (when
+  // available from whisper-1) flows through the optional 4th argument.
   const handleAiFinal = useCallback(
-    (chunk: string, startMs: number, endMs: number) => {
+    (
+      chunk: string,
+      startMs: number,
+      endMs: number,
+      words?: Array<{ text: string; startMs: number; endMs: number }>,
+    ) => {
       handleTranscript(chunk, true);
-      handleFinalTranscript(chunk, startMs, endMs);
+      handleFinalTranscript(chunk, startMs, endMs, words);
     },
     [handleTranscript, handleFinalTranscript],
   );
@@ -1123,11 +1170,64 @@ export default function Home() {
           text: s.text,
           start: s.startMs / 1000,
           end: s.endMs / 1000,
+          ...(s.words && s.words.length
+            ? {
+                words: s.words.map((w) => ({
+                  text: w.text,
+                  start: w.startMs / 1000,
+                  end: w.endMs / 1000,
+                })),
+              }
+            : {}),
         })),
       },
       null,
       2,
     );
+
+  // Flatten every segment's word list into a single absolute-ordered array
+  // for karaoke-style per-word cue exports. Used by both .srt and .vtt
+  // builders so the file structure stays consistent.
+  const collectWords = (): Array<{
+    text: string;
+    startMs: number;
+    endMs: number;
+  }> =>
+    transcriptSegments
+      .flatMap((s) =>
+        (s.words ?? []).map((w) => ({
+          text: w.text.trim(),
+          startMs: w.startMs,
+          endMs: w.endMs,
+        })),
+      )
+      .filter((w) => w.text.length > 0 && w.endMs > w.startMs)
+      .sort((a, b) => a.startMs - b.startMs);
+
+  const hasWords = transcriptSegments.some((s) => !!s.words?.length);
+
+  const buildWordSrt = () =>
+    collectWords()
+      .map(
+        (w, i) =>
+          `${i + 1}\n${formatTimestamp(w.startMs, ",")} --> ${formatTimestamp(
+            w.endMs,
+            ",",
+          )}\n${w.text.trim()}\n`,
+      )
+      .join("\n");
+
+  const buildWordVtt = () =>
+    "WEBVTT\n\n" +
+    collectWords()
+      .map(
+        (w) =>
+          `${formatTimestamp(w.startMs, ".")} --> ${formatTimestamp(
+            w.endMs,
+            ".",
+          )}\n${w.text.trim()}\n`,
+      )
+      .join("\n");
 
   const downloadBlob = (content: string, filename: string, mime: string) => {
     const blob = new Blob([content], { type: `${mime};charset=utf-8` });
@@ -1171,6 +1271,30 @@ export default function Home() {
       downloadBlob(buildSegmentsJson(), exportFilename("json"), "application/json"),
     );
 
+  const requireWords = (action: () => void) => {
+    if (!hasWords) {
+      showToast(
+        "err",
+        "No word-level timing — enable AI dictation and re-record to get karaoke cues.",
+      );
+      return;
+    }
+    action();
+  };
+
+  const handleExportWordSrt = () =>
+    requireWords(() =>
+      downloadBlob(
+        buildWordSrt(),
+        exportFilename("words.srt"),
+        "application/x-subrip",
+      ),
+    );
+  const handleExportWordVtt = () =>
+    requireWords(() =>
+      downloadBlob(buildWordVtt(), exportFilename("words.vtt"), "text/vtt"),
+    );
+
   const handleDownloadText = () => {
     downloadBlob(text, exportFilename("txt"), "text/plain");
   };
@@ -1205,6 +1329,28 @@ export default function Home() {
     [syncTextFromSegments],
   );
 
+  // After a segment's bracket changes (start/end edit, split, etc.), reclamp
+  // its per-word array into the new [startMs,endMs] window, drop any words
+  // that no longer have a positive duration inside that window, and keep the
+  // list sorted. Returns undefined when nothing remains so the property is
+  // omitted from the segment instead of carrying an empty array.
+  const reclampWords = (
+    words: Array<{ text: string; startMs: number; endMs: number }> | undefined,
+    startMs: number,
+    endMs: number,
+  ) => {
+    if (!words?.length) return undefined;
+    const out = words
+      .map((w) => ({
+        text: w.text,
+        startMs: Math.max(startMs, Math.min(endMs, w.startMs)),
+        endMs: Math.max(startMs, Math.min(endMs, w.endMs)),
+      }))
+      .filter((w) => w.text.trim().length > 0 && w.endMs > w.startMs)
+      .sort((a, b) => a.startMs - b.startMs);
+    return out.length ? out : undefined;
+  };
+
   const updateSegmentStart = useCallback((index: number, ms: number) => {
     setTranscriptSegments((prev) => {
       if (index < 0 || index >= prev.length) return prev;
@@ -1215,7 +1361,12 @@ export default function Home() {
       const clamped = Math.max(minMs, Math.min(ms, maxMs));
       if (clamped === cur.startMs) return prev;
       const next = prev.slice();
-      next[index] = { ...cur, startMs: clamped };
+      const words = reclampWords(cur.words, clamped, cur.endMs);
+      next[index] = {
+        ...cur,
+        startMs: clamped,
+        ...(words ? { words } : { words: undefined }),
+      };
       return next;
     });
   }, []);
@@ -1230,7 +1381,12 @@ export default function Home() {
       const clamped = Math.max(minMs, Math.min(ms, maxMs));
       if (clamped === cur.endMs) return prev;
       const next = prev.slice();
-      next[index] = { ...cur, endMs: clamped };
+      const words = reclampWords(cur.words, cur.startMs, clamped);
+      next[index] = {
+        ...cur,
+        endMs: clamped,
+        ...(words ? { words } : { words: undefined }),
+      };
       // Also bump the rolling end-cursor so newly-dictated chunks line up
       // after the edited cue if it was the last one.
       if (index === prev.length - 1) lastSegmentEndMsRef.current = clamped;
@@ -1273,12 +1429,35 @@ export default function Home() {
         const span = Math.max(1, cur.endMs - cur.startMs);
         const mid = cur.startMs + Math.round((span * cut) / Math.max(1, len));
         const safeMid = Math.max(cur.startMs + 1, Math.min(mid, cur.endMs - 1));
+        // Distribute words by their own timing: anything ending at-or-before
+        // the split point goes left; anything starting at-or-after goes right;
+        // straddlers are dropped (rare and ambiguous).
+        const leftWords = reclampWords(
+          cur.words?.filter((w) => w.endMs <= safeMid),
+          cur.startMs,
+          safeMid,
+        );
+        const rightWords = reclampWords(
+          cur.words?.filter((w) => w.startMs >= safeMid),
+          safeMid,
+          cur.endMs,
+        );
         const next = prev.slice();
         next.splice(
           index,
           1,
-          { text: left, startMs: cur.startMs, endMs: safeMid },
-          { text: right, startMs: safeMid, endMs: cur.endMs },
+          {
+            text: left,
+            startMs: cur.startMs,
+            endMs: safeMid,
+            ...(leftWords ? { words: leftWords } : {}),
+          },
+          {
+            text: right,
+            startMs: safeMid,
+            endMs: cur.endMs,
+            ...(rightWords ? { words: rightWords } : {}),
+          },
         );
         syncTextFromSegments(next);
         return next;
@@ -1289,16 +1468,28 @@ export default function Home() {
 
   // Merge a row into the previous one. Concatenates text with a single space
   // (collapsing internal blanks) and stretches the timing to span both cues.
+  // Word arrays are concatenated when both sides have them; if either side
+  // lacks word timing the merged segment drops words entirely (mixing timed
+  // and untimed words would produce misleading karaoke output).
   const mergeSegmentUp = useCallback(
     (index: number) => {
       setTranscriptSegments((prev) => {
         if (index <= 0 || index >= prev.length) return prev;
         const above = prev[index - 1];
         const cur = prev[index];
+        const mergedWords =
+          above.words?.length && cur.words?.length
+            ? reclampWords(
+                [...above.words, ...cur.words],
+                above.startMs,
+                cur.endMs,
+              )
+            : undefined;
         const merged = {
           text: `${above.text} ${cur.text}`.replace(/\s+/g, " ").trim(),
           startMs: above.startMs,
           endMs: cur.endMs,
+          ...(mergedWords ? { words: mergedWords } : {}),
         };
         const next = prev.slice();
         next.splice(index - 1, 2, merged);
@@ -1743,6 +1934,24 @@ export default function Home() {
                     <Clock className="w-3.5 h-3.5 mr-2" />
                     .json
                     <span className="ml-auto text-[10px] text-muted-foreground">timestamps</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={handleExportWordSrt}
+                    disabled={!hasWords}
+                    data-testid="menuitem-download-words-srt"
+                  >
+                    <Clock className="w-3.5 h-3.5 mr-2" />
+                    .srt (per-word)
+                    <span className="ml-auto text-[10px] text-muted-foreground">karaoke</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={handleExportWordVtt}
+                    disabled={!hasWords}
+                    data-testid="menuitem-download-words-vtt"
+                  >
+                    <Clock className="w-3.5 h-3.5 mr-2" />
+                    .vtt (per-word)
+                    <span className="ml-auto text-[10px] text-muted-foreground">karaoke</span>
                   </DropdownMenuItem>
                   {transcriptSegments.length === 0 && (
                     <>

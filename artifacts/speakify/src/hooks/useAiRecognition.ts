@@ -2,11 +2,27 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 type RecognitionStatus = "idle" | "listening" | "unsupported";
 
+// Word-level timing for karaoke-style subtitle export. startMs/endMs are
+// absolute performance.now() values, same clock as the chunk bracket, so
+// callers can convert to session-relative offsets without bookkeeping.
+export interface RecognitionWord {
+  text: string;
+  startMs: number;
+  endMs: number;
+}
+
 interface UseAiRecognitionOptions {
   // startMs/endMs are absolute performance.now() values bracketing the audio
   // that produced this transcript chunk. Used by callers to build accurate
-  // subtitle cues that line up with the spoken audio.
-  onFinalTranscript: (text: string, startMs: number, endMs: number) => void;
+  // subtitle cues that line up with the spoken audio. The optional `words`
+  // array carries per-word timing (whisper-1 verbose_json) — callers that
+  // want word-level subtitles can slice it directly.
+  onFinalTranscript: (
+    text: string,
+    startMs: number,
+    endMs: number,
+    words?: RecognitionWord[],
+  ) => void;
   language?: string;
   chunkMs?: number;
   onError?: (msg: string) => void;
@@ -67,7 +83,10 @@ export function useAiRecognition({
   const nextChunkIdRef = useRef(0);
   const nextEmitIdRef = useRef(0);
   const pendingResultsRef = useRef<
-    Map<number, { text: string; startMs: number; endMs: number }>
+    Map<
+      number,
+      { text: string; startMs: number; endMs: number; words?: RecognitionWord[] }
+    >
   >(new Map());
   // performance.now() captured when each chunk's recorder spawned, indexed
   // by chunk id, so emitted transcripts carry the correct audio bracket.
@@ -92,7 +111,7 @@ export function useAiRecognition({
       pending.delete(nextEmitIdRef.current);
       nextEmitIdRef.current += 1;
       if (entry.text) {
-        onFinalRef.current(entry.text, entry.startMs, entry.endMs);
+        onFinalRef.current(entry.text, entry.startMs, entry.endMs, entry.words);
       }
     }
   }, []);
@@ -113,11 +132,17 @@ export function useAiRecognition({
         return;
       }
       const iso = toIso639(langRef.current);
-      const url = iso ? `/api/stt?language=${iso}` : "/api/stt";
+      // Always request word-level timestamps — server falls back to chunk-only
+      // text gracefully if the upstream model can't provide them, and the
+      // extra payload is tiny.
+      const params = new URLSearchParams({ words: "1" });
+      if (iso) params.set("language", iso);
+      const url = `/api/stt?${params.toString()}`;
       const ext = (blob.type.split("/")[1] || "webm").split(";")[0];
       const fd = new FormData();
       fd.set("file", blob, `chunk-${id}.${ext}`);
       if (iso) fd.set("language", iso);
+      fd.set("words", "1");
       try {
         const res = await fetch(url, {
           method: "POST",
@@ -141,9 +166,33 @@ export function useAiRecognition({
           drainEmitQueue();
           return;
         }
-        const data = (await res.json()) as { text?: string };
+        const data = (await res.json()) as {
+          text?: string;
+          words?: Array<{ text?: string; start?: number; end?: number }>;
+        };
         const text = (data.text || "").trim();
-        pendingResultsRef.current.set(id, { text, startMs, endMs });
+        // Convert per-word timings (seconds, relative to the audio chunk) to
+        // absolute performance.now() ms by anchoring at the chunk's recorded
+        // startMs. End-of-chunk words may extend a few ms past endMs — leave
+        // them be and let the consumer clamp if needed.
+        const words: RecognitionWord[] | undefined = Array.isArray(data.words)
+          ? data.words
+              .filter(
+                (w): w is { text: string; start: number; end: number } =>
+                  !!w &&
+                  typeof w.text === "string" &&
+                  typeof w.start === "number" &&
+                  typeof w.end === "number" &&
+                  isFinite(w.start) &&
+                  isFinite(w.end),
+              )
+              .map((w) => ({
+                text: w.text,
+                startMs: startMs + Math.max(0, w.start) * 1000,
+                endMs: startMs + Math.max(w.start, w.end) * 1000,
+              }))
+          : undefined;
+        pendingResultsRef.current.set(id, { text, startMs, endMs, words });
         drainEmitQueue();
       } catch (err: unknown) {
         const msg =
