@@ -1,5 +1,6 @@
-// Browser-side text extraction for txt/md/pdf/docx/epub; flags audio files
-// for the AI Whisper upgrade flow.
+// Browser-side text extraction for txt/md/pdf/docx/epub/images; falls back to
+// Tesseract.js OCR for scanned PDFs (no embedded text) and image uploads.
+// Flags audio files for the AI Whisper upgrade flow.
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
 export interface BookChapter {
@@ -7,6 +8,14 @@ export interface BookChapter {
   title: string;
   text: string;
 }
+
+export type ExtractProgress =
+  | { phase: "pdf-text"; page: number; pageCount: number }
+  | { phase: "ocr"; page: number; pageCount: number; progress: number };
+
+export type ExtractOptions = {
+  onProgress?: (p: ExtractProgress) => void;
+};
 
 export type ExtractResult =
   | { kind: "text"; title: string; text: string }
@@ -62,6 +71,7 @@ const PDF_EXTS = /\.pdf$/i;
 const DOCX_EXTS = /\.docx$/i;
 const EPUB_EXTS = /\.epub$/i;
 const KINDLE_EXTS = /\.(mobi|azw3?|kfx|prc)$/i;
+const IMAGE_EXTS = /\.(png|jpe?g|webp|bmp|gif)$/i;
 const AUDIO_EXTS = /\.(mp3|wav|m4a|webm|ogg|oga|flac|aac)$/i;
 
 function baseName(name: string): string {
@@ -121,7 +131,86 @@ async function loadPdfjs() {
   return pdfjsPromise;
 }
 
-async function extractPdf(file: File): Promise<ExtractResult> {
+// A single shared Tesseract worker — instantiating it is expensive
+// (downloads the WASM core + English traineddata), so we keep one warm
+// for the lifetime of the page.
+type TesseractWorker = {
+  recognize: (image: HTMLCanvasElement | ImageBitmap | Blob | string) =>
+    Promise<{ data: { text: string } }>;
+  terminate: () => Promise<void>;
+};
+
+let tesseractWorkerPromise: Promise<TesseractWorker> | null = null;
+async function loadTesseractWorker(
+  onProgress?: (p: { status: string; progress: number }) => void,
+): Promise<TesseractWorker> {
+  if (!tesseractWorkerPromise) {
+    tesseractWorkerPromise = (async () => {
+      const tesseract = (await import("tesseract.js")) as unknown as {
+        createWorker: (
+          lang: string,
+          oem?: number,
+          opts?: { logger?: (m: { status: string; progress: number }) => void },
+        ) => Promise<TesseractWorker>;
+      };
+      // OEM 1 = LSTM only (smaller download, modern engine).
+      return tesseract.createWorker("eng", 1, {
+        logger: (m) => onProgress?.(m),
+      });
+    })();
+  } else if (onProgress) {
+    // Worker already warm — emit a synthetic "ready" tick so callers
+    // can show forward motion immediately.
+    onProgress({ status: "ready", progress: 1 });
+  }
+  return tesseractWorkerPromise;
+}
+
+// Render a PDF page to a canvas at a sensible OCR resolution and return it.
+async function renderPdfPageToCanvas(
+  page: Awaited<ReturnType<Awaited<ReturnType<typeof loadPdfjs>>["getDocument"]>["promise"]>["getPage"] extends (
+    n: number,
+  ) => Promise<infer P>
+    ? P
+    : never,
+): Promise<HTMLCanvasElement> {
+  // Roughly 200 DPI relative to PDF user units (72/inch). Higher = better
+  // accuracy, slower OCR. 2.0 strikes a good balance for browser use.
+  const viewport = page.getViewport({ scale: 2.0 });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.ceil(viewport.width);
+  canvas.height = Math.ceil(viewport.height);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Could not create 2D canvas context for OCR");
+  await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+  return canvas;
+}
+
+async function ocrPdf(
+  doc: Awaited<ReturnType<Awaited<ReturnType<typeof loadPdfjs>>["getDocument"]>["promise"]>,
+  onProgress?: (p: ExtractProgress) => void,
+): Promise<string> {
+  const worker = await loadTesseractWorker();
+  const pageCount = doc.numPages;
+  let combined = "";
+  for (let pageNum = 1; pageNum <= pageCount; pageNum++) {
+    onProgress?.({ phase: "ocr", page: pageNum, pageCount, progress: 0 });
+    const page = await doc.getPage(pageNum);
+    const canvas = await renderPdfPageToCanvas(page);
+    const { data } = await worker.recognize(canvas);
+    combined += (data.text || "").trim() + "\n\n";
+    onProgress?.({ phase: "ocr", page: pageNum, pageCount, progress: 1 });
+    // Free the canvas memory between pages.
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+  return combined.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+async function extractPdf(
+  file: File,
+  options?: ExtractOptions,
+): Promise<ExtractResult> {
   const pdfjs = await loadPdfjs();
   const data = new Uint8Array(await file.arrayBuffer());
   const doc = await pdfjs.getDocument({ data }).promise;
@@ -136,6 +225,11 @@ async function extractPdf(file: File): Promise<ExtractResult> {
     // metadata is optional
   }
   for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
+    options?.onProgress?.({
+      phase: "pdf-text",
+      page: pageNum,
+      pageCount: doc.numPages,
+    });
     const page = await doc.getPage(pageNum);
     const content = await page.getTextContent();
     const pageText = content.items
@@ -151,10 +245,19 @@ async function extractPdf(file: File): Promise<ExtractResult> {
   }
   combined = combined.trim();
   if (!combined) {
+    // Scanned PDF — fall back to OCR per page.
+    const ocrText = await ocrPdf(doc, options?.onProgress);
+    if (!ocrText) {
+      return {
+        kind: "error",
+        message:
+          "OCR finished but no text was recognized. The pages may be blank or too low-resolution.",
+      };
+    }
     return {
-      kind: "error",
-      message:
-        "No embedded text found. Scanned PDFs need OCR, which isn't supported yet.",
+      kind: "text",
+      title: title || baseName(file.name),
+      text: ocrText,
     };
   }
   return { kind: "text", title: title || baseName(file.name), text: combined };
@@ -354,7 +457,29 @@ async function extractEpub(file: File): Promise<ExtractResult> {
   return { kind: "book", title, bookId, chapters };
 }
 
-export async function extractText(file: File): Promise<ExtractResult> {
+async function extractImage(
+  file: File,
+  options?: ExtractOptions,
+): Promise<ExtractResult> {
+  options?.onProgress?.({ phase: "ocr", page: 1, pageCount: 1, progress: 0 });
+  const worker = await loadTesseractWorker();
+  const { data } = await worker.recognize(file);
+  options?.onProgress?.({ phase: "ocr", page: 1, pageCount: 1, progress: 1 });
+  const text = (data.text || "").trim();
+  if (!text) {
+    return {
+      kind: "error",
+      message:
+        "OCR finished but no text was recognized in this image. Try a clearer or higher-resolution scan.",
+    };
+  }
+  return { kind: "text", title: baseName(file.name), text };
+}
+
+export async function extractText(
+  file: File,
+  options?: ExtractOptions,
+): Promise<ExtractResult> {
   const name = file.name || "file";
 
   if (EPUB_EXTS.test(name) || file.type === "application/epub+zip") {
@@ -368,7 +493,7 @@ export async function extractText(file: File): Promise<ExtractResult> {
     };
   }
   if (PDF_EXTS.test(name) || file.type === "application/pdf") {
-    return extractPdf(file);
+    return extractPdf(file, options);
   }
   if (
     DOCX_EXTS.test(name) ||
@@ -376,6 +501,9 @@ export async function extractText(file: File): Promise<ExtractResult> {
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
   ) {
     return extractDocx(file);
+  }
+  if (IMAGE_EXTS.test(name) || file.type.startsWith("image/")) {
+    return extractImage(file, options);
   }
   if (
     TEXT_EXTS.test(name) ||
@@ -390,7 +518,7 @@ export async function extractText(file: File): Promise<ExtractResult> {
   }
   return {
     kind: "error",
-    message: `Unsupported file type "${name.split(".").pop()}". Use .txt, .md, .pdf, .docx, .epub, or an audio file.`,
+    message: `Unsupported file type "${name.split(".").pop()}". Use .txt, .md, .pdf, .docx, .epub, an image (.png/.jpg), or an audio file.`,
   };
 }
 
@@ -406,6 +534,12 @@ export const SUPPORTED_FILE_TYPES = [
   ".pdf",
   ".docx",
   ".epub",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".bmp",
+  ".gif",
   ".mp3",
   ".wav",
   ".m4a",

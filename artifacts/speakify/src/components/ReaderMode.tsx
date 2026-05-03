@@ -50,6 +50,7 @@ const ACCEPT_ATTR =
 type Status =
   | { kind: "idle" }
   | { kind: "parsing"; label: string }
+  | { kind: "ocr"; label: string }
   | { kind: "fetching"; label: string };
 
 export function ReaderMode({
@@ -161,7 +162,21 @@ export function ReaderMode({
       }
       setStatus({ kind: "parsing", label: `Parsing ${file.name}…` });
       try {
-        const result = await extractText(file);
+        const result = await extractText(file, {
+          onProgress: (p) => {
+            if (p.phase === "ocr") {
+              const label = p.pageCount > 1
+                ? `OCR running… page ${p.page} of ${p.pageCount}`
+                : `OCR running…`;
+              setStatus({ kind: "ocr", label });
+            } else if (p.phase === "pdf-text") {
+              setStatus({
+                kind: "parsing",
+                label: `Reading PDF page ${p.page} of ${p.pageCount}…`,
+              });
+            }
+          },
+        });
         if (result.kind === "error") {
           reportError(result.message);
           return;
@@ -261,7 +276,7 @@ export function ReaderMode({
         Add content
         <span className="ml-auto flex items-center gap-2 font-mono normal-case tracking-normal text-[10px] text-muted-foreground/70">
           <span className="hidden sm:inline">
-            drop a file · pdf · docx · epub · txt · md · audio · url
+            drop a file · pdf · docx · epub · txt · md · image · audio · url
           </span>
           <ChevronDown
             className={`w-3.5 h-3.5 transition-transform ${
@@ -310,7 +325,7 @@ export function ReaderMode({
           </>
         ) : (
           <p className="flex-1 text-xs text-muted-foreground self-center">
-            Drop a file (.pdf, .docx, .txt, .md, audio) below or click Upload.
+            Drop a file (.pdf, .docx, .txt, .md, image, audio) below or click Upload.
           </p>
         )}
         <Button
@@ -320,7 +335,7 @@ export function ReaderMode({
           className="rounded-xl gap-2"
           data-testid="reader-upload-button"
         >
-          {status.kind === "parsing" ? (
+          {status.kind === "parsing" || status.kind === "ocr" ? (
             <Loader2 className="w-4 h-4 animate-spin" />
           ) : (
             <Upload className="w-4 h-4" />
@@ -346,7 +361,8 @@ export function ReaderMode({
           data-testid="reader-progress"
         >
           <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          {status.kind === "parsing" || status.kind === "fetching"
+          {status.kind === "parsing" || status.kind === "fetching" ||
+              status.kind === "ocr"
             ? status.label
             : ""}
         </p>
