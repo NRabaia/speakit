@@ -2118,10 +2118,62 @@ Hello world.
     { "role": "assistant", "content": "Hello! How can I help?" },
     { "role": "user",      "content": "latest user message" }
   ],
-  "timestamp": "2024-01-01T12:00:00.000Z"
+  "timestamp": "2024-01-01T12:00:00.000Z",
+  "stream": true
 }`}</CodeBlock>
                   <p className="text-sm text-muted-foreground">
                     The <code className="bg-muted px-1 rounded">messages</code> array is OpenAI-compatible — point your webhook straight at an LLM, or unwrap and forward as needed. Replies are parsed with the same shapes as the home-page webhook (plain string, <code className="bg-muted px-1 rounded">{`{text}`}</code>, OpenAI / Anthropic responses).
+                  </p>
+
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground pt-2">Tool / function calling (agent loop)</div>
+                  <p className="text-sm text-muted-foreground">
+                    Return a <code className="bg-muted px-1 rounded">tool_calls</code> field on a non-streaming JSON reply and SpeakIt renders each call as a collapsible card inside the assistant bubble with its arguments and a textarea for the result. When the user submits the results, the page POSTs again with the tool outputs appended to <code className="bg-muted px-1 rounded">messages</code> as <code className="bg-muted px-1 rounded">role:&quot;tool&quot;</code> entries. The loop continues until your webhook returns a plain text reply with no further <code className="bg-muted px-1 rounded">tool_calls</code>.
+                  </p>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">1. Webhook returns tool calls</div>
+                  <CodeBlock>{`{
+  "content": "Let me check the weather for you.",
+  "tool_calls": [
+    {
+      "id": "call_abc",
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "arguments": "{\\"city\\":\\"Paris\\",\\"unit\\":\\"C\\"}"
+      }
+    }
+  ]
+}`}</CodeBlock>
+                  <p className="text-sm text-muted-foreground">
+                    Top-level <code className="bg-muted px-1 rounded">tool_calls</code> works, and so does the OpenAI nested form (<code className="bg-muted px-1 rounded">choices[0].message.tool_calls</code>). <code className="bg-muted px-1 rounded">arguments</code> may be a JSON-string or a pre-parsed object — SpeakIt normalizes both. Tool calls are detected on non-streaming JSON replies; for the agent loop, return <code className="bg-muted px-1 rounded">application/json</code> instead of SSE.
+                  </p>
+
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">2. Page sends results back</div>
+                  <CodeBlock>{`{
+  "text": "(last user turn)",
+  "messages": [
+    { "role": "user", "content": "What's the weather in Paris?" },
+    {
+      "role": "assistant",
+      "content": "Let me check the weather for you.",
+      "tool_calls": [{
+        "id": "call_abc",
+        "type": "function",
+        "function": { "name": "get_weather", "arguments": "{\\"city\\":\\"Paris\\"}" }
+      }]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_abc",
+      "name": "get_weather",
+      "content": "{\\"temp\\":18,\\"unit\\":\\"C\\",\\"sky\\":\\"cloudy\\"}"
+    }
+  ]
+}`}</CodeBlock>
+
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">3. Final reply ends the loop</div>
+                  <CodeBlock>{`{ "content": "It's 18 °C and cloudy in Paris right now." }`}</CodeBlock>
+                  <p className="text-sm text-muted-foreground">
+                    The reply has no <code className="bg-muted px-1 rounded">tool_calls</code> — the page renders it as a normal assistant bubble and (if Auto-speak is on) reads it aloud. Each round-trip is a single fetch, so you can return more <code className="bg-muted px-1 rounded">tool_calls</code> at any step to chain multiple actions.
                   </p>
                 </div>
                 <div className="rounded-xl border overflow-hidden text-sm mt-2">
@@ -2137,6 +2189,7 @@ Hello world.
                       <tr><td className="px-4 py-2.5 font-mono text-primary">Auto-speak replies</td><td className="px-4 py-2.5 text-muted-foreground">Toggle in the chat header</td></tr>
                       <tr><td className="px-4 py-2.5 font-mono text-primary">Export</td><td className="px-4 py-2.5 text-muted-foreground">Copy, JSON, or Markdown from the toolbar</td></tr>
                       <tr><td className="px-4 py-2.5 font-mono text-primary">Webhook + language</td><td className="px-4 py-2.5 text-muted-foreground">Shared with the home-page settings</td></tr>
+                      <tr><td className="px-4 py-2.5 font-mono text-primary">Tool calling</td><td className="px-4 py-2.5 text-muted-foreground">Return <code className="bg-muted px-1 rounded">tool_calls</code> → collapsible cards inside the assistant bubble; submit results to continue the loop</td></tr>
                     </tbody>
                   </table>
                 </div>

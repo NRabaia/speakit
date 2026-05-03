@@ -54,7 +54,19 @@ import {
 } from "@/components/ui/alert-dialog";
 import { useTheme } from "@/components/ThemeProvider";
 import { Moon, Sun } from "lucide-react";
-import { useConversation, type ChatMessage } from "@/hooks/useConversation";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import { Badge } from "@/components/ui/badge";
+import { ChevronDown, Wrench } from "lucide-react";
+import {
+  useConversation,
+  type ChatMessage,
+  type ToolCall,
+} from "@/hooks/useConversation";
 import { useRecognition } from "@/hooks/useRecognition";
 import { useSpeech } from "@/hooks/useSpeech";
 
@@ -155,6 +167,118 @@ function extractSpeakableText(body: string): string | null {
     }
   }
   return trimmed;
+}
+
+// Tool-call helpers ---------------------------------------------------------
+
+// Normalize whatever shape a model emitted into our internal ToolCall list.
+// Accepts both top-level `tool_calls` and the OpenAI nested shape under
+// `choices[0].message.tool_calls`. Each entry must have a function name;
+// missing ids are synthesized so the UI has a stable key to render against.
+function parseToolCalls(parsed: unknown): ToolCall[] {
+  if (!parsed || typeof parsed !== "object") return [];
+  let raw: unknown = (parsed as Record<string, unknown>)["tool_calls"];
+  if (!Array.isArray(raw)) {
+    const choices = (parsed as Record<string, unknown>)["choices"];
+    if (Array.isArray(choices) && choices[0] && typeof choices[0] === "object") {
+      const msg = (choices[0] as Record<string, unknown>)["message"];
+      if (msg && typeof msg === "object") {
+        raw = (msg as Record<string, unknown>)["tool_calls"];
+      }
+    }
+  }
+  if (!Array.isArray(raw)) return [];
+  const out: ToolCall[] = [];
+  let auto = 0;
+  for (const t of raw) {
+    if (!t || typeof t !== "object") continue;
+    const r = t as Record<string, unknown>;
+    const fnRaw = r["function"];
+    const fn =
+      fnRaw && typeof fnRaw === "object"
+        ? (fnRaw as Record<string, unknown>)
+        : r;
+    const name = fn["name"];
+    if (typeof name !== "string" || !name.trim()) continue;
+    let args: string;
+    const a = fn["arguments"];
+    if (typeof a === "string") {
+      args = a;
+    } else if (a === undefined) {
+      args = "{}";
+    } else {
+      try {
+        args = JSON.stringify(a);
+      } catch {
+        args = "{}";
+      }
+    }
+    const id =
+      typeof r["id"] === "string" && r["id"]
+        ? (r["id"] as string)
+        : `call_${Date.now()}_${auto++}`;
+    out.push({ id, name, arguments: args });
+  }
+  return out;
+}
+
+// Pull the text "content" portion out of a JSON response, ignoring tool_calls.
+// Returns null when the body is not JSON or has no recognizable content field.
+function extractContentField(parsed: unknown): string | null {
+  if (typeof parsed === "string") return parsed;
+  if (!parsed || typeof parsed !== "object") return null;
+  const obj = parsed as Record<string, unknown>;
+  for (const key of [
+    "text",
+    "response",
+    "message",
+    "reply",
+    "content",
+    "output",
+  ] as const) {
+    const v = obj[key];
+    if (typeof v === "string") return v;
+  }
+  const choices = obj["choices"];
+  if (Array.isArray(choices) && choices[0] && typeof choices[0] === "object") {
+    const msg = (choices[0] as Record<string, unknown>)["message"];
+    if (msg && typeof msg === "object") {
+      const c = (msg as Record<string, unknown>)["content"];
+      if (typeof c === "string") return c;
+    }
+  }
+  return null;
+}
+
+// Convert internal messages into the OpenAI-compatible `messages` array.
+// Assistant turns may carry `tool_calls`; tool-role turns expand to
+// `{role:"tool", tool_call_id, name, content}` so the model can see the
+// function output in the next turn.
+function serializeMessages(
+  list: ChatMessage[],
+): Array<Record<string, unknown>> {
+  return list.map((m) => {
+    if (m.role === "tool") {
+      return {
+        role: "tool",
+        tool_call_id: m.toolCallId ?? "",
+        name: m.toolName ?? "",
+        content: m.content,
+      };
+    }
+    if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+      return {
+        role: "assistant",
+        content: m.content,
+        tool_calls: m.toolCalls.map((c) => ({
+          id: c.id,
+          type: "function",
+          function: { name: c.name, arguments: c.arguments },
+        })),
+      };
+    }
+    return { role: m.role, content: m.content };
+  });
 }
 
 // Streaming helpers ---------------------------------------------------------
@@ -359,10 +483,7 @@ export default function Chat() {
       try {
         const payload = {
           text: userText,
-          messages: next.map((m) => ({
-            role: m.role,
-            content: m.content,
-          })),
+          messages: serializeMessages(next),
           timestamp: new Date().toISOString(),
           stream: true,
         };
@@ -387,8 +508,32 @@ export default function Chat() {
 
         if (!canStream) {
           // Buffered fallback for non-streaming endpoints — preserves
-          // the existing behaviour for any webhook returning JSON.
+          // the existing behaviour for any webhook returning JSON, and
+          // additionally surfaces any `tool_calls` field as collapsible
+          // cards inside the assistant bubble. When tool calls are
+          // present we don't auto-speak: the page waits for the user
+          // to submit results before resuming the request loop.
           const body = await res.text();
+          let parsed: unknown = null;
+          const trimmedBody = body.trim();
+          if (trimmedBody.startsWith("{") || trimmedBody.startsWith("[")) {
+            try {
+              parsed = JSON.parse(trimmedBody);
+            } catch {
+              parsed = null;
+            }
+          }
+          const toolCalls = parseToolCalls(parsed);
+          if (toolCalls.length > 0) {
+            const content =
+              extractContentField(parsed)?.trim() ?? "";
+            conv.addAssistantWithToolsTo(
+              originThreadId,
+              content,
+              toolCalls,
+            );
+            return;
+          }
           const speakable = extractSpeakableText(body) || "(empty response)";
           conv.addAssistantTo(originThreadId, speakable);
           if (autoSpeak && ttsSupported) speakText(speakable);
@@ -490,6 +635,92 @@ export default function Chat() {
       }
     },
     [webhookUrl, conv, autoSpeak, ttsSupported, speakText, enqueueSpeech],
+  );
+
+  // Drafts for in-progress tool results, keyed by `${messageId}:${callId}`.
+  // Lives in component state so each card has its own controlled textarea
+  // without spilling unfinished input back into persistent storage.
+  const [toolDrafts, setToolDrafts] = useState<Record<string, string>>({});
+  const setToolDraft = useCallback((key: string, value: string) => {
+    setToolDrafts((d) => ({ ...d, [key]: value }));
+  }, []);
+
+  // After the user fills in a result for every tool call on an assistant
+  // message, this callback writes the results into the thread as tool-role
+  // messages and re-fires the webhook. The model's reply may itself contain
+  // more tool_calls, so the loop continues naturally — sendToWebhook is
+  // re-entered with the freshly-extended message list.
+  const submitToolResults = useCallback(
+    (assistantMessageId: string) => {
+      const thread = conv.threads.find((t) =>
+        t.messages.some((m) => m.id === assistantMessageId),
+      );
+      if (!thread) return;
+      const assistant = thread.messages.find(
+        (m) => m.id === assistantMessageId,
+      );
+      if (!assistant || !assistant.toolCalls?.length) return;
+
+      const filled: Array<{ call: ToolCall; result: string }> = [];
+      for (const c of assistant.toolCalls) {
+        if (c.result !== undefined) {
+          filled.push({ call: c, result: c.result });
+          continue;
+        }
+        const draft = toolDrafts[`${assistant.id}:${c.id}`] ?? "";
+        if (!draft.trim()) {
+          setError(
+            `Provide a result for "${c.name}" before sending back to the assistant.`,
+          );
+          return;
+        }
+        filled.push({ call: c, result: draft });
+      }
+      setError(null);
+
+      // Persist the user-supplied results onto the assistant card so the
+      // textareas swap to a read-only view, then append one tool-role
+      // message per call (in the original order) so the next webhook turn
+      // sees a valid OpenAI tool-call sequence.
+      const appended: ChatMessage[] = [];
+      for (const { call, result } of filled) {
+        if (call.result === undefined) {
+          conv.setToolResultIn(thread.id, assistant.id, call.id, result);
+        }
+        const msg = conv.addToolResultTo(
+          thread.id,
+          call.id,
+          call.name,
+          result,
+        );
+        appended.push(msg);
+      }
+
+      // Drop any drafts we just consumed.
+      setToolDrafts((d) => {
+        const cp = { ...d };
+        for (const { call } of filled) delete cp[`${assistant.id}:${call.id}`];
+        return cp;
+      });
+
+      // Build the fresh transcript: existing messages (with tool_calls
+      // already attached on the assistant turn via setToolResultIn) plus
+      // the just-appended tool-role results.
+      const updated = thread.messages.map((m) => {
+        if (m.id !== assistant.id) return m;
+        return {
+          ...m,
+          toolCalls: m.toolCalls?.map((c) => {
+            const f = filled.find((x) => x.call.id === c.id);
+            return f && c.result === undefined ? { ...c, result: f.result } : c;
+          }),
+        };
+      });
+      const next = [...updated, ...appended];
+      const lastUser = [...next].reverse().find((m) => m.role === "user");
+      void sendToWebhook(next, lastUser?.content ?? "", thread.id);
+    },
+    [conv, toolDrafts, sendToWebhook],
   );
 
   // Refs let recognition callbacks read the latest "busy" state without
@@ -1031,35 +1262,162 @@ export default function Chat() {
             </div>
           )}
 
-          {conv.messages.map((m) => (
-            <div
-              key={m.id}
-              className={`flex gap-2 ${
-                m.role === "user" ? "justify-end" : "justify-start"
-              }`}
-              data-testid={`chat-msg-${m.role}`}
-            >
-              {m.role === "assistant" && (
-                <div className="shrink-0 w-7 h-7 rounded-full bg-primary/10 flex items-center justify-center">
-                  <Bot className="w-4 h-4 text-primary" />
+          {conv.messages.map((m) => {
+            if (m.role === "tool") {
+              return (
+                <div
+                  key={m.id}
+                  className="flex gap-2 justify-start"
+                  data-testid="chat-msg-tool"
+                >
+                  <div className="shrink-0 w-7 h-7 rounded-full bg-amber-500/10 flex items-center justify-center">
+                    <Wrench className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                  </div>
+                  <div className="max-w-[80%] rounded-2xl rounded-bl-sm border border-amber-500/30 bg-amber-50/50 dark:bg-amber-950/20 px-4 py-2 text-xs">
+                    <div className="font-mono text-amber-700 dark:text-amber-400">
+                      tool · {m.toolName ?? "result"}
+                    </div>
+                    <div className="mt-1 whitespace-pre-wrap text-foreground/80 font-mono">
+                      {m.content}
+                    </div>
+                  </div>
                 </div>
-              )}
+              );
+            }
+            const hasToolCalls =
+              m.role === "assistant" && !!m.toolCalls && m.toolCalls.length > 0;
+            const allCallsAnswered =
+              hasToolCalls &&
+              m.toolCalls!.every((c) => c.result !== undefined);
+            return (
               <div
-                className={`px-4 py-2.5 rounded-2xl max-w-[80%] whitespace-pre-wrap text-sm leading-relaxed shadow-sm ${
-                  m.role === "user"
-                    ? "bg-primary text-primary-foreground rounded-br-sm"
-                    : "bg-card border rounded-bl-sm"
+                key={m.id}
+                className={`flex gap-2 ${
+                  m.role === "user" ? "justify-end" : "justify-start"
                 }`}
+                data-testid={`chat-msg-${m.role}`}
               >
-                {m.content}
-              </div>
-              {m.role === "user" && (
-                <div className="shrink-0 w-7 h-7 rounded-full bg-muted flex items-center justify-center">
-                  <User className="w-4 h-4 text-muted-foreground" />
+                {m.role === "assistant" && (
+                  <div className="shrink-0 w-7 h-7 rounded-full bg-primary/10 flex items-center justify-center">
+                    <Bot className="w-4 h-4 text-primary" />
+                  </div>
+                )}
+                <div
+                  className={`flex flex-col gap-2 max-w-[80%] ${
+                    m.role === "user" ? "items-end" : "items-start"
+                  }`}
+                >
+                  {(m.content || !hasToolCalls) && (
+                    <div
+                      className={`px-4 py-2.5 rounded-2xl whitespace-pre-wrap text-sm leading-relaxed shadow-sm ${
+                        m.role === "user"
+                          ? "bg-primary text-primary-foreground rounded-br-sm"
+                          : "bg-card border rounded-bl-sm"
+                      }`}
+                    >
+                      {m.content || (hasToolCalls ? "" : "")}
+                    </div>
+                  )}
+                  {hasToolCalls && (
+                    <div
+                      className="w-full space-y-2"
+                      data-testid={`chat-tool-calls-${m.id}`}
+                    >
+                      {m.toolCalls!.map((c) => {
+                        const draftKey = `${m.id}:${c.id}`;
+                        const isDone = c.result !== undefined;
+                        return (
+                          <Collapsible
+                            key={c.id}
+                            defaultOpen={!isDone}
+                            data-testid={`chat-tool-call-${c.id}`}
+                          >
+                            <div className="rounded-xl border bg-card overflow-hidden">
+                              <CollapsibleTrigger asChild>
+                                <button
+                                  type="button"
+                                  className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-muted/50"
+                                >
+                                  <Wrench className="w-3.5 h-3.5 text-primary shrink-0" />
+                                  <span className="font-mono text-xs font-semibold truncate">
+                                    {c.name}
+                                  </span>
+                                  <Badge
+                                    variant={isDone ? "secondary" : "default"}
+                                    className="ml-auto text-[10px] h-5"
+                                  >
+                                    {isDone ? "Result sent" : "Pending"}
+                                  </Badge>
+                                  <ChevronDown className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+                                </button>
+                              </CollapsibleTrigger>
+                              <CollapsibleContent className="px-3 pb-3 space-y-2 border-t">
+                                <div className="space-y-1 pt-2">
+                                  <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                                    Arguments
+                                  </div>
+                                  <pre className="text-xs font-mono bg-muted/50 rounded-md p-2 overflow-x-auto whitespace-pre-wrap break-words">
+                                    {(() => {
+                                      try {
+                                        return JSON.stringify(
+                                          JSON.parse(c.arguments),
+                                          null,
+                                          2,
+                                        );
+                                      } catch {
+                                        return c.arguments || "{}";
+                                      }
+                                    })()}
+                                  </pre>
+                                </div>
+                                <div className="space-y-1">
+                                  <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                                    Result
+                                  </div>
+                                  {isDone ? (
+                                    <pre className="text-xs font-mono bg-muted/50 rounded-md p-2 overflow-x-auto whitespace-pre-wrap break-words">
+                                      {c.result}
+                                    </pre>
+                                  ) : (
+                                    <Textarea
+                                      value={toolDrafts[draftKey] ?? ""}
+                                      onChange={(e) =>
+                                        setToolDraft(draftKey, e.target.value)
+                                      }
+                                      placeholder='Paste the tool output (plain text or JSON), e.g. {"temp":72,"unit":"F"}'
+                                      className="min-h-[72px] text-xs font-mono"
+                                      data-testid={`chat-tool-input-${c.id}`}
+                                    />
+                                  )}
+                                </div>
+                              </CollapsibleContent>
+                            </div>
+                          </Collapsible>
+                        );
+                      })}
+                      {!allCallsAnswered && (
+                        <Button
+                          size="sm"
+                          onClick={() => submitToolResults(m.id)}
+                          className="rounded-full gap-1.5"
+                          disabled={thinking}
+                          data-testid={`chat-tool-submit-${m.id}`}
+                        >
+                          <Wrench className="w-3.5 h-3.5" />
+                          Send results to assistant
+                        </Button>
+                      )}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-          ))}
+                {m.role === "user" && (
+                  <div className="shrink-0 w-7 h-7 rounded-full bg-muted flex items-center justify-center">
+                    <User className="w-4 h-4 text-muted-foreground" />
+                  </div>
+                )}
+              </div>
+            );
+          })}
 
           {thinking && (
             <div

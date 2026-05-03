@@ -1,11 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-export type ChatRole = "user" | "assistant";
+export type ChatRole = "user" | "assistant" | "tool";
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  // OpenAI-compatible JSON-stringified arguments. Some models also send
+  // pre-parsed objects; we always normalize to a string when storing.
+  arguments: string;
+  // User-supplied result, set once the user submits a value back to the
+  // assistant. Once set, the corresponding tool-role message is appended
+  // to the thread and the request loop continues.
+  result?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: ChatRole;
   content: string;
   timestamp: number;
+  // Assistant-only: any function/tool calls the model wants the page to run.
+  toolCalls?: ToolCall[];
+  // Tool-role only: id of the assistant tool call this result satisfies,
+  // and the function name (mirrored for convenience / display).
+  toolCallId?: string;
+  toolName?: string;
 }
 
 export interface ChatThread {
@@ -33,15 +52,16 @@ function newId() {
 }
 
 function isMessage(m: unknown): m is ChatMessage {
-  return (
-    !!m &&
-    typeof m === "object" &&
-    typeof (m as ChatMessage).id === "string" &&
-    ((m as ChatMessage).role === "user" ||
-      (m as ChatMessage).role === "assistant") &&
-    typeof (m as ChatMessage).content === "string" &&
-    typeof (m as ChatMessage).timestamp === "number"
-  );
+  if (!m || typeof m !== "object") return false;
+  const o = m as ChatMessage;
+  if (typeof o.id !== "string") return false;
+  if (o.role !== "user" && o.role !== "assistant" && o.role !== "tool") {
+    return false;
+  }
+  if (typeof o.content !== "string") return false;
+  if (typeof o.timestamp !== "number") return false;
+  if (o.toolCalls !== undefined && !Array.isArray(o.toolCalls)) return false;
+  return true;
 }
 
 function isThread(t: unknown): t is ChatThread {
@@ -276,6 +296,86 @@ export function useConversation() {
     [patchThread],
   );
 
+  // Append an assistant message that includes one or more pending tool
+  // calls. The page renders these as collapsible cards; once the user
+  // submits a result, setToolResultIn updates the corresponding entry
+  // and the request loop sends a follow-up turn.
+  const addAssistantWithToolsTo = useCallback(
+    (
+      threadId: string,
+      content: string,
+      toolCalls: ToolCall[],
+    ): string => {
+      const id = newId();
+      const msg: ChatMessage = {
+        id,
+        role: "assistant",
+        content,
+        timestamp: Date.now(),
+        toolCalls: toolCalls.map((c) => ({ ...c })),
+      };
+      patchThread(threadId, (t) => ({
+        ...t,
+        messages: [...t.messages, msg].slice(-MAX_MESSAGES),
+      }));
+      return id;
+    },
+    [patchThread],
+  );
+
+  // Append a tool-role message that satisfies a previous assistant tool
+  // call. These get serialized into the OpenAI-style messages array on
+  // the next webhook turn.
+  const addToolResultTo = useCallback(
+    (
+      threadId: string,
+      toolCallId: string,
+      toolName: string,
+      result: string,
+    ): ChatMessage => {
+      const msg: ChatMessage = {
+        id: newId(),
+        role: "tool",
+        content: result,
+        timestamp: Date.now(),
+        toolCallId,
+        toolName,
+      };
+      patchThread(threadId, (t) => ({
+        ...t,
+        messages: [...t.messages, msg].slice(-MAX_MESSAGES),
+      }));
+      return msg;
+    },
+    [patchThread],
+  );
+
+  // Mark a specific tool call inside an assistant message as completed.
+  // Used to stash the user-supplied result on the bubble itself so the
+  // card can swap from input mode to a read-only "Result sent" state.
+  const setToolResultIn = useCallback(
+    (
+      threadId: string,
+      messageId: string,
+      toolCallId: string,
+      result: string,
+    ) => {
+      patchThread(threadId, (t) => ({
+        ...t,
+        messages: t.messages.map((m) => {
+          if (m.id !== messageId || !m.toolCalls) return m;
+          return {
+            ...m,
+            toolCalls: m.toolCalls.map((c) =>
+              c.id === toolCallId ? { ...c, result } : c,
+            ),
+          };
+        }),
+      }));
+    },
+    [patchThread],
+  );
+
   const addAssistantPending = useCallback((): {
     id: string;
     threadId: string;
@@ -430,17 +530,50 @@ export function useConversation() {
   const exportMarkdown = useCallback(() => {
     return messages
       .map((m) => {
-        const who = m.role === "user" ? "**You**" : "**Assistant**";
-        return `${who}:\n\n${m.content}`;
+        const who =
+          m.role === "user"
+            ? "**You**"
+            : m.role === "tool"
+            ? `**Tool result (${m.toolName ?? "unnamed"})**`
+            : "**Assistant**";
+        const tools = m.toolCalls?.length
+          ? "\n\n" +
+            m.toolCalls
+              .map(
+                (c) =>
+                  `_Tool call: \`${c.name}(${c.arguments})\`${
+                    c.result ? ` → ${c.result}` : " — pending"
+                  }_`,
+              )
+              .join("\n")
+          : "";
+        return `${who}:\n\n${m.content}${tools}`;
       })
       .join("\n\n---\n\n");
   }, [messages]);
   const exportPlain = useCallback(
     () =>
       messages
-        .map(
-          (m) => `${m.role === "user" ? "You" : "Assistant"}: ${m.content}`,
-        )
+        .map((m) => {
+          const who =
+            m.role === "user"
+              ? "You"
+              : m.role === "tool"
+              ? `Tool result (${m.toolName ?? "unnamed"})`
+              : "Assistant";
+          const tools = m.toolCalls?.length
+            ? " " +
+              m.toolCalls
+                .map(
+                  (c) =>
+                    `[tool: ${c.name}(${c.arguments})${
+                      c.result ? ` → ${c.result}` : " (pending)"
+                    }]`,
+                )
+                .join(" ")
+            : "";
+          return `${who}: ${m.content}${tools}`;
+        })
         .join("\n\n"),
     [messages],
   );
@@ -461,7 +594,10 @@ export function useConversation() {
     clear,
     // Thread-scoped variants for in-flight requests
     addAssistantTo,
+    addAssistantWithToolsTo,
     addAssistantPendingTo,
+    addToolResultTo,
+    setToolResultIn,
     updateAssistantIn,
     removeMessageIn,
     // Thread ops
