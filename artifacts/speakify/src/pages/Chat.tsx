@@ -292,11 +292,13 @@ export default function Chat() {
   } = useSpeech();
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  // Re-scroll on every content change so streamed bubbles stay in view.
+  const lastContent = conv.messages[conv.messages.length - 1]?.content ?? "";
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  }, [conv.messages.length, thinking]);
+  }, [conv.messages.length, thinking, lastContent]);
 
   const sendToWebhook = useCallback(
     async (next: ChatMessage[], userText: string) => {
