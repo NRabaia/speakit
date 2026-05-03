@@ -39,7 +39,12 @@ const API_BASE = `${import.meta.env.BASE_URL}api`.replace(/\/+/g, "/");
 const READER_ENDPOINT = `${API_BASE}/reader/fetch`;
 const READER_STATUS_ENDPOINT = `${API_BASE}/reader/status`;
 
-const ACCEPT_ATTR = SUPPORTED_FILE_TYPES.join(",") + ",text/*,audio/*";
+// Kindle formats are intentionally listed so users can pick one and
+// receive the friendly "convert to EPUB first" guidance instead of the
+// browser silently filtering them out.
+const ACCEPT_ATTR =
+  SUPPORTED_FILE_TYPES.join(",") +
+  ",.mobi,.azw,.azw3,.kfx,.prc,text/*,audio/*";
 
 type Status =
   | { kind: "idle" }
