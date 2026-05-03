@@ -111,13 +111,13 @@ test.describe("Timestamped transcripts & subtitle export", () => {
     await segmentsToggle.click();
     const panel = page.getByTestId("segments-panel");
     await expect(panel).toBeVisible();
-    await expect(page.getByTestId("segment-row-0")).toContainText("Hello world.");
-    await expect(page.getByTestId("segment-row-1")).toContainText(
+    await expect(page.getByTestId("segment-text-0")).toHaveValue("Hello world.");
+    await expect(page.getByTestId("segment-text-1")).toHaveValue(
       "How are you today?",
     );
 
-    // Clicking the second row should focus the textarea and select that span.
-    await page.getByTestId("segment-row-1").click();
+    // Clicking the row's jump button should focus the textarea and select that span.
+    await page.getByTestId("segment-jump-1").click();
     const selected = await page.evaluate(() => {
       const ta = document.querySelector(
         '[data-testid="input-text"]',
@@ -126,6 +126,106 @@ test.describe("Timestamped transcripts & subtitle export", () => {
       return ta.value.slice(ta.selectionStart, ta.selectionEnd);
     });
     expect(selected).toBe("How are you today?");
+  });
+
+  test("Editing segment text and timing flows back into exports", async ({
+    page,
+  }) => {
+    await installSpeechRecognitionMock(page);
+    await page.goto("/");
+    await startMicAndDictate(page, ["First line.", "Second line."]);
+    await page.getByTestId("button-mic-toggle").click();
+
+    await page.getByTestId("button-toggle-segments").click();
+
+    // Edit the text of segment 0 and commit a new end timestamp.
+    const text0 = page.getByTestId("segment-text-0");
+    await text0.fill("Edited first line.");
+    await text0.blur();
+    const end0 = page.getByTestId("segment-end-0");
+    await end0.fill("00:00:01.500");
+    await end0.blur();
+
+    // Textarea was synced from segments, so the joined text reflects the edit.
+    await expect(page.getByTestId("input-text")).toHaveValue(
+      "Edited first line. Second line.",
+    );
+
+    // Re-export SRT and confirm the new text + the new end stamp are present.
+    await page.getByTestId("button-download-menu").click();
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.getByTestId("menuitem-download-srt").click(),
+    ]);
+    const stream = await download.createReadStream();
+    const chunks: Buffer[] = [];
+    for await (const c of stream) chunks.push(c as Buffer);
+    const body = Buffer.concat(chunks).toString("utf8");
+    expect(body).toContain("Edited first line.");
+    expect(body).toContain("00:00:01,500");
+  });
+
+  test("Enter inside a segment splits at the caret", async ({ page }) => {
+    await installSpeechRecognitionMock(page);
+    await page.goto("/");
+    await startMicAndDictate(page, ["alpha bravo charlie"]);
+    await page.getByTestId("button-mic-toggle").click();
+
+    await page.getByTestId("button-toggle-segments").click();
+    const text0 = page.getByTestId("segment-text-0");
+    // Place the caret right before "bravo" (after "alpha ") and press Enter.
+    await text0.focus();
+    await page.evaluate(() => {
+      const el = document.querySelector(
+        '[data-testid="segment-text-0"]',
+      ) as HTMLInputElement | null;
+      if (el) el.setSelectionRange(6, 6);
+    });
+    await text0.press("Enter");
+
+    await expect(page.getByTestId("segment-text-0")).toHaveValue("alpha");
+    await expect(page.getByTestId("segment-text-1")).toHaveValue("bravo charlie");
+    await expect(page.getByTestId("input-text")).toHaveValue("alpha bravo charlie");
+  });
+
+  test("Backspace at start of a segment merges into the previous row", async ({
+    page,
+  }) => {
+    await installSpeechRecognitionMock(page);
+    await page.goto("/");
+    await startMicAndDictate(page, ["alpha", "bravo"]);
+    await page.getByTestId("button-mic-toggle").click();
+
+    await page.getByTestId("button-toggle-segments").click();
+    const text1 = page.getByTestId("segment-text-1");
+    await text1.focus();
+    await page.evaluate(() => {
+      const el = document.querySelector(
+        '[data-testid="segment-text-1"]',
+      ) as HTMLInputElement | null;
+      if (el) el.setSelectionRange(0, 0);
+    });
+    await text1.press("Backspace");
+
+    await expect(page.getByTestId("segment-text-0")).toHaveValue("alpha bravo");
+    await expect(page.getByTestId("segment-text-1")).toHaveCount(0);
+    await expect(page.getByTestId("input-text")).toHaveValue("alpha bravo");
+  });
+
+  test("Delete button removes a segment and updates the export", async ({
+    page,
+  }) => {
+    await installSpeechRecognitionMock(page);
+    await page.goto("/");
+    await startMicAndDictate(page, ["keep me", "drop me"]);
+    await page.getByTestId("button-mic-toggle").click();
+
+    await page.getByTestId("button-toggle-segments").click();
+    await page.getByTestId("segment-delete-1").click();
+
+    await expect(page.getByTestId("segment-text-0")).toHaveValue("keep me");
+    await expect(page.getByTestId("segment-text-1")).toHaveCount(0);
+    await expect(page.getByTestId("input-text")).toHaveValue("keep me");
   });
 
   test("Download menu exports .srt, .vtt, and .json with non-empty content", async ({

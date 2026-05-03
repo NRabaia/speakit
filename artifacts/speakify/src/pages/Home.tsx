@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, memo } from "react";
 import { Link, useLocation } from "wouter";
 import { useSpeech } from "@/hooks/useSpeech";
 import { useRecognition } from "@/hooks/useRecognition";
@@ -24,10 +24,114 @@ import {
   Mic, MicOff, Copy, Check, Webhook, Zap, ChevronDown,
   Languages, Trash2, Download, Send, Volume2, Keyboard,
   Sparkles, Loader2, MessageSquare, Clock, FileText,
-  BookOpen, ChevronLeft, ChevronRight,
+  BookOpen, ChevronLeft, ChevronRight, Crosshair, Scissors,
 } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+
+// Format ms → "HH:MM:SS,mmm" for SRT or "HH:MM:SS.mmm" for VTT.
+function formatTimestamp(ms: number, sep: "," | "." = "."): string {
+  const safe = Math.max(0, Math.floor(ms));
+  const totalSec = Math.floor(safe / 1000);
+  const hh = String(Math.floor(totalSec / 3600)).padStart(2, "0");
+  const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, "0");
+  const ss = String(totalSec % 60).padStart(2, "0");
+  const mmm = String(safe % 1000).padStart(3, "0");
+  return `${hh}:${mm}:${ss}${sep}${mmm}`;
+}
+
+// Parse a free-form timestamp into milliseconds. Accepts "HH:MM:SS.mmm",
+// "MM:SS.mmm", "SS.mmm", or plain "1234" (treated as ms). Comma is allowed
+// as the millisecond separator (SRT-style). Returns null on bad input.
+function parseTimestamp(input: string): number | null {
+  const t = input.trim();
+  if (!t) return null;
+  const norm = t.replace(",", ".");
+  // Strict shapes: "S", "S.mmm", "M:SS[.mmm]", "H:MM:SS[.mmm]", or a bare
+  // integer >=1000 interpreted as raw milliseconds. Reject incomplete forms
+  // like "1:" or ":" so a bad blur doesn't silently commit to 0/junk.
+  const reHMS = /^(\d+):([0-5]?\d):([0-5]?\d)(?:\.(\d{1,3}))?$/;
+  const reMS = /^(\d+):([0-5]?\d)(?:\.(\d{1,3}))?$/;
+  const reS = /^(\d+)(?:\.(\d{1,3}))?$/;
+  let h = 0,
+    mn = 0,
+    s = 0,
+    ms = 0;
+  let m: RegExpMatchArray | null;
+  if ((m = norm.match(reHMS))) {
+    h = +m[1];
+    mn = +m[2];
+    s = +m[3];
+    ms = m[4] ? +m[4].padEnd(3, "0") : 0;
+  } else if ((m = norm.match(reMS))) {
+    mn = +m[1];
+    s = +m[2];
+    ms = m[3] ? +m[3].padEnd(3, "0") : 0;
+  } else if ((m = norm.match(reS))) {
+    const whole = +m[1];
+    // Bare integers like "1234" without a decimal point are interpreted as
+    // raw milliseconds — matches the read-out for sub-second cues.
+    if (!m[2] && whole >= 1000) return whole;
+    s = whole;
+    ms = m[2] ? +m[2].padEnd(3, "0") : 0;
+  } else {
+    return null;
+  }
+  return (h * 3600 + mn * 60 + s) * 1000 + ms;
+}
+
+// Controlled timestamp input: holds local draft string so the user can
+// type freely (e.g. typing "1:" before the seconds), then commits an
+// integer ms value on blur or Enter when the draft parses cleanly.
+// Reverts the draft when external `value` changes (e.g. another row was
+// merged into this one) or when the input is invalid on blur.
+const SegmentTimestampInput = memo(function SegmentTimestampInput({
+  value,
+  onCommit,
+  testId,
+  ariaLabel,
+}: {
+  value: number;
+  onCommit: (ms: number) => void;
+  testId: string;
+  ariaLabel: string;
+}) {
+  const [draft, setDraft] = useState(() => formatTimestamp(value, "."));
+  const lastSyncedRef = useRef(value);
+  useEffect(() => {
+    if (value !== lastSyncedRef.current) {
+      lastSyncedRef.current = value;
+      setDraft(formatTimestamp(value, "."));
+    }
+  }, [value]);
+  return (
+    <Input
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => {
+        const ms = parseTimestamp(draft);
+        if (ms == null) {
+          setDraft(formatTimestamp(value, "."));
+          return;
+        }
+        if (ms !== value) {
+          lastSyncedRef.current = ms;
+          onCommit(ms);
+        }
+        setDraft(formatTimestamp(ms, "."));
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          (e.target as HTMLInputElement).blur();
+        }
+      }}
+      className="h-7 w-[88px] text-[11px] font-mono px-2 tabular-nums"
+      aria-label={ariaLabel}
+      data-testid={testId}
+    />
+  );
+});
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -247,6 +351,13 @@ export default function Home() {
         if (typeof parsed.text === "string" && parsed.text) {
           confirmedTextRef.current = parsed.text;
           setText(parsed.text);
+        } else if (Array.isArray(parsed.segments) && parsed.segments.length) {
+          // Older payloads omitted `text`; reconstruct from segments using
+          // the same canonical join so the textarea matches the cues after
+          // reload (otherwise edits would start from an empty body).
+          const joined = parsed.segments.map((s) => s.text).join(" ");
+          confirmedTextRef.current = joined;
+          setText(joined);
         }
       }
     } catch {}
@@ -980,15 +1091,6 @@ export default function Home() {
     setCurrentChapterIdx(0);
   }, []);
 
-  // Format ms → "HH:MM:SS,mmm" for SRT or "HH:MM:SS.mmm" for VTT
-  const formatTimestamp = (ms: number, sep: "," | ".") => {
-    const totalSec = Math.floor(ms / 1000);
-    const hh = String(Math.floor(totalSec / 3600)).padStart(2, "0");
-    const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, "0");
-    const ss = String(totalSec % 60).padStart(2, "0");
-    const mmm = String(Math.floor(ms % 1000)).padStart(3, "0");
-    return `${hh}:${mm}:${ss}${sep}${mmm}`;
-  };
 
   const buildSrt = () =>
     transcriptSegments
@@ -1073,10 +1175,145 @@ export default function Home() {
     downloadBlob(text, exportFilename("txt"), "text/plain");
   };
 
-  // Click a segment row → focus the textarea and select that segment's text.
-  // Offsets follow the same separator-rule as handleTranscript: each finalized
-  // chunk is appended with a single space when the previous text doesn't end
-  // in whitespace.
+  // Inline segment edits ----------------------------------------------------
+  // After any user-driven edit, regenerate the textarea body from the current
+  // segments (single-space joined, matching handleTranscript) so exports and
+  // playback stay in sync with the cues.
+  const syncTextFromSegments = useCallback(
+    (segs: Array<{ text: string; startMs: number; endMs: number }>) => {
+      // Join EVERY segment (including any blanks) so derived outputs —
+      // textarea, exports, jump-to-segment offsets — all agree on the
+      // same canonical layout. Empty rows show as a leading/extra space
+      // but stay addressable until the user explicitly deletes them.
+      const joined = segs.map((s) => s.text).join(" ");
+      confirmedTextRef.current = joined;
+      setText(joined);
+    },
+    [setText],
+  );
+
+  const updateSegmentText = useCallback(
+    (index: number, value: string) => {
+      setTranscriptSegments((prev) => {
+        if (index < 0 || index >= prev.length) return prev;
+        const next = prev.slice();
+        next[index] = { ...next[index], text: value };
+        syncTextFromSegments(next);
+        return next;
+      });
+    },
+    [syncTextFromSegments],
+  );
+
+  const updateSegmentStart = useCallback((index: number, ms: number) => {
+    setTranscriptSegments((prev) => {
+      if (index < 0 || index >= prev.length) return prev;
+      const cur = prev[index];
+      // Clamp: don't cross the previous cue's end or this cue's own end.
+      const minMs = index > 0 ? prev[index - 1].endMs : 0;
+      const maxMs = Math.max(minMs, cur.endMs - 1);
+      const clamped = Math.max(minMs, Math.min(ms, maxMs));
+      if (clamped === cur.startMs) return prev;
+      const next = prev.slice();
+      next[index] = { ...cur, startMs: clamped };
+      return next;
+    });
+  }, []);
+
+  const updateSegmentEnd = useCallback((index: number, ms: number) => {
+    setTranscriptSegments((prev) => {
+      if (index < 0 || index >= prev.length) return prev;
+      const cur = prev[index];
+      const minMs = cur.startMs + 1;
+      const maxMs =
+        index < prev.length - 1 ? prev[index + 1].startMs : Number.MAX_SAFE_INTEGER;
+      const clamped = Math.max(minMs, Math.min(ms, maxMs));
+      if (clamped === cur.endMs) return prev;
+      const next = prev.slice();
+      next[index] = { ...cur, endMs: clamped };
+      // Also bump the rolling end-cursor so newly-dictated chunks line up
+      // after the edited cue if it was the last one.
+      if (index === prev.length - 1) lastSegmentEndMsRef.current = clamped;
+      return next;
+    });
+  }, []);
+
+  const deleteSegment = useCallback(
+    (index: number) => {
+      setTranscriptSegments((prev) => {
+        if (index < 0 || index >= prev.length) return prev;
+        const next = prev.slice();
+        next.splice(index, 1);
+        if (next.length === 0) lastSegmentEndMsRef.current = 0;
+        else if (index >= next.length) {
+          lastSegmentEndMsRef.current = next[next.length - 1].endMs;
+        }
+        syncTextFromSegments(next);
+        return next;
+      });
+    },
+    [syncTextFromSegments],
+  );
+
+  // Split a segment at the current cursor position. Time is split
+  // proportionally to the character offset so each half lines up roughly
+  // with the spoken duration of its words.
+  const splitSegment = useCallback(
+    (index: number, caret: number) => {
+      setTranscriptSegments((prev) => {
+        if (index < 0 || index >= prev.length) return prev;
+        const cur = prev[index];
+        const len = cur.text.length;
+        const cut = Math.max(0, Math.min(caret, len));
+        // Refuse degenerate splits — would create an empty cue.
+        if (cut === 0 || cut === len) return prev;
+        const left = cur.text.slice(0, cut).trimEnd();
+        const right = cur.text.slice(cut).trimStart();
+        if (!left || !right) return prev;
+        const span = Math.max(1, cur.endMs - cur.startMs);
+        const mid = cur.startMs + Math.round((span * cut) / Math.max(1, len));
+        const safeMid = Math.max(cur.startMs + 1, Math.min(mid, cur.endMs - 1));
+        const next = prev.slice();
+        next.splice(
+          index,
+          1,
+          { text: left, startMs: cur.startMs, endMs: safeMid },
+          { text: right, startMs: safeMid, endMs: cur.endMs },
+        );
+        syncTextFromSegments(next);
+        return next;
+      });
+    },
+    [syncTextFromSegments],
+  );
+
+  // Merge a row into the previous one. Concatenates text with a single space
+  // (collapsing internal blanks) and stretches the timing to span both cues.
+  const mergeSegmentUp = useCallback(
+    (index: number) => {
+      setTranscriptSegments((prev) => {
+        if (index <= 0 || index >= prev.length) return prev;
+        const above = prev[index - 1];
+        const cur = prev[index];
+        const merged = {
+          text: `${above.text} ${cur.text}`.replace(/\s+/g, " ").trim(),
+          startMs: above.startMs,
+          endMs: cur.endMs,
+        };
+        const next = prev.slice();
+        next.splice(index - 1, 2, merged);
+        if (index === prev.length - 1) lastSegmentEndMsRef.current = merged.endMs;
+        syncTextFromSegments(next);
+        return next;
+      });
+    },
+    [syncTextFromSegments],
+  );
+
+  // Click a segment timestamp → focus the textarea and select that segment's
+  // text. Offsets follow the same separator-rule as handleTranscript: each
+  // finalized chunk is appended with a single space when the previous text
+  // doesn't end in whitespace.
   const handleJumpToSegment = (index: number) => {
     const ta = textareaRef.current;
     if (!ta) return;
@@ -1544,8 +1781,11 @@ export default function Home() {
             </div>
           )}
 
-          {/* Segments view — timestamped rows. Click to jump to that span in
-              the textarea. Read-only for v1; edits happen in the textarea. */}
+          {/* Segments view — inline-editable timestamped rows. Edit text or
+              start/end inline. Press Enter inside the text input to split at
+              the caret; Backspace at position 0 merges into the row above.
+              Edits flow back into the textarea (and exports) and persist to
+              localStorage via the existing transcriptSegments effect. */}
           {showSegments && transcriptSegments.length > 0 && (
             <div
               className="rounded-2xl border bg-card overflow-hidden"
@@ -1555,23 +1795,100 @@ export default function Home() {
                 <Clock className="w-3.5 h-3.5" />
                 Timestamped segments
                 <span className="ml-auto font-mono text-[10px] normal-case tracking-normal text-muted-foreground/70">
-                  click a row to jump
+                  edit inline · Enter splits · Backspace at start merges up
                 </span>
               </div>
-              <div className="max-h-72 overflow-y-auto divide-y">
+              <div className="max-h-96 overflow-y-auto divide-y">
                 {transcriptSegments.map((seg, i) => (
-                  <button
+                  <div
                     key={i}
-                    type="button"
-                    onClick={() => handleJumpToSegment(i)}
-                    className="w-full text-left px-4 py-2.5 hover:bg-muted/60 transition-colors flex gap-3 items-start"
+                    className="px-3 py-2 hover:bg-muted/30 transition-colors flex flex-col sm:flex-row gap-2 sm:items-center"
                     data-testid={`segment-row-${i}`}
                   >
-                    <span className="text-[11px] font-mono text-muted-foreground shrink-0 pt-0.5 tabular-nums">
-                      {formatTimestamp(seg.startMs, ".").slice(0, 8)}
-                    </span>
-                    <span className="text-sm leading-snug flex-1">{seg.text}</span>
-                  </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <SegmentTimestampInput
+                        value={seg.startMs}
+                        onCommit={(ms) => updateSegmentStart(i, ms)}
+                        testId={`segment-start-${i}`}
+                        ariaLabel={`Segment ${i + 1} start time`}
+                      />
+                      <span className="text-muted-foreground text-xs">→</span>
+                      <SegmentTimestampInput
+                        value={seg.endMs}
+                        onCommit={(ms) => updateSegmentEnd(i, ms)}
+                        testId={`segment-end-${i}`}
+                        ariaLabel={`Segment ${i + 1} end time`}
+                      />
+                    </div>
+                    <Input
+                      value={seg.text}
+                      onChange={(e) => updateSegmentText(i, e.target.value)}
+                      onKeyDown={(e) => {
+                        const el = e.currentTarget;
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          const caret = el.selectionStart ?? el.value.length;
+                          splitSegment(i, caret);
+                        } else if (
+                          e.key === "Backspace" &&
+                          (el.selectionStart ?? 0) === 0 &&
+                          (el.selectionEnd ?? 0) === 0 &&
+                          i > 0
+                        ) {
+                          e.preventDefault();
+                          mergeSegmentUp(i);
+                        }
+                      }}
+                      className="h-7 flex-1 text-sm"
+                      aria-label={`Segment ${i + 1} text`}
+                      data-testid={`segment-text-${i}`}
+                    />
+                    <div className="flex items-center gap-1 shrink-0 self-end sm:self-auto">
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                        onClick={() => handleJumpToSegment(i)}
+                        title="Jump to this span in the transcript"
+                        aria-label={`Jump to segment ${i + 1} in transcript`}
+                        data-testid={`segment-jump-${i}`}
+                      >
+                        <Crosshair className="w-3.5 h-3.5" />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                        onClick={() => {
+                          const el = document.querySelector<HTMLInputElement>(
+                            `[data-testid="segment-text-${i}"]`,
+                          );
+                          const caret =
+                            el?.selectionStart ?? Math.floor(seg.text.length / 2);
+                          splitSegment(i, caret);
+                        }}
+                        title="Split at cursor (or midpoint)"
+                        aria-label={`Split segment ${i + 1}`}
+                        data-testid={`segment-split-${i}`}
+                      >
+                        <Scissors className="w-3.5 h-3.5" />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                        onClick={() => deleteSegment(i)}
+                        title="Delete segment"
+                        aria-label={`Delete segment ${i + 1}`}
+                        data-testid={`segment-delete-${i}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </Button>
+                    </div>
+                  </div>
                 ))}
               </div>
             </div>
