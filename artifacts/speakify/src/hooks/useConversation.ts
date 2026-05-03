@@ -279,6 +279,27 @@ export function useConversation() {
     return { id, threadId };
   }, [patchActive]);
 
+  // Thread-scoped pending message: anchors a streaming reply to a specific
+  // thread regardless of which thread the user has selected by the time the
+  // first chunk arrives.
+  const addAssistantPendingTo = useCallback(
+    (threadId: string): string => {
+      const id = newId();
+      const msg: ChatMessage = {
+        id,
+        role: "assistant",
+        content: "",
+        timestamp: Date.now(),
+      };
+      patchThread(threadId, (t) => ({
+        ...t,
+        messages: [...t.messages, msg].slice(-MAX_MESSAGES),
+      }));
+      return id;
+    },
+    [patchThread],
+  );
+
   const updateAssistant = useCallback(
     (id: string, content: string) => {
       patchActive((t) => ({
@@ -418,6 +439,7 @@ export function useConversation() {
     clear,
     // Thread-scoped variants for in-flight requests
     addAssistantTo,
+    addAssistantPendingTo,
     updateAssistantIn,
     removeMessageIn,
     // Thread ops

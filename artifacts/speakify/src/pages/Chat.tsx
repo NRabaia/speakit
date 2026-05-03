@@ -395,11 +395,11 @@ export default function Chat() {
           return;
         }
 
-        const pending = conv.addAssistantPending();
-        if (!pending) return;
-        const assistantId = pending.id;
-        // Streaming chunks always land in the thread that originated this
-        // request, even if the user has switched to a different one.
+        // Anchor the pending bubble to the thread that issued the request,
+        // not whichever thread happens to be active when the first chunk
+        // arrives — otherwise switching threads mid-stream would orphan the
+        // reply.
+        const assistantId = conv.addAssistantPendingTo(originThreadId);
         const targetThreadId = originThreadId;
         let fullText = "";
         let speakBuf = "";
