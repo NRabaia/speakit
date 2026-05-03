@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 export type ChatRole = "user" | "assistant";
 export interface ChatMessage {
@@ -8,84 +8,262 @@ export interface ChatMessage {
   timestamp: number;
 }
 
-const STORAGE_KEY = "speakit:chat:v1";
+export interface ChatThread {
+  id: string;
+  title: string;
+  webhookUrl?: string;
+  messages: ChatMessage[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface ThreadStore {
+  version: 2;
+  activeId: string | null;
+  threads: ChatThread[];
+}
+
+const STORAGE_KEY = "speakit:chat:threads:v2";
+const LEGACY_KEY = "speakit:chat:v1";
 const MAX_MESSAGES = 200;
-
-function readStorage(): ChatMessage[] {
-  if (typeof window === "undefined") return [];
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (m): m is ChatMessage =>
-        m &&
-        typeof m.id === "string" &&
-        (m.role === "user" || m.role === "assistant") &&
-        typeof m.content === "string" &&
-        typeof m.timestamp === "number",
-    );
-  } catch {
-    return [];
-  }
-}
-
-function writeStorage(messages: ChatMessage[]) {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(messages));
-  } catch {
-    // quota — ignore
-  }
-}
+const MAX_THREADS = 50;
 
 function newId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
+function isMessage(m: unknown): m is ChatMessage {
+  return (
+    !!m &&
+    typeof m === "object" &&
+    typeof (m as ChatMessage).id === "string" &&
+    ((m as ChatMessage).role === "user" ||
+      (m as ChatMessage).role === "assistant") &&
+    typeof (m as ChatMessage).content === "string" &&
+    typeof (m as ChatMessage).timestamp === "number"
+  );
+}
+
+function isThread(t: unknown): t is ChatThread {
+  if (!t || typeof t !== "object") return false;
+  const o = t as ChatThread;
+  return (
+    typeof o.id === "string" &&
+    typeof o.title === "string" &&
+    Array.isArray(o.messages) &&
+    o.messages.every(isMessage) &&
+    typeof o.createdAt === "number" &&
+    typeof o.updatedAt === "number"
+  );
+}
+
+function readLegacyMessages(): ChatMessage[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(LEGACY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(isMessage);
+  } catch {
+    return [];
+  }
+}
+
+function makeThread(title: string, messages: ChatMessage[] = []): ChatThread {
+  const now = Date.now();
+  return {
+    id: newId(),
+    title,
+    messages,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function readStore(): ThreadStore {
+  if (typeof window === "undefined") {
+    return { version: 2, activeId: null, threads: [] };
+  }
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        Array.isArray((parsed as ThreadStore).threads)
+      ) {
+        const threads = (parsed as ThreadStore).threads.filter(isThread);
+        const activeId = (parsed as ThreadStore).activeId;
+        const validActive =
+          typeof activeId === "string" && threads.some((t) => t.id === activeId)
+            ? activeId
+            : threads[0]?.id ?? null;
+        return { version: 2, activeId: validActive, threads };
+      }
+    }
+  } catch {
+    // fall through to migration / fresh
+  }
+  // Migrate legacy single-thread storage if present.
+  const legacy = readLegacyMessages();
+  if (legacy.length > 0) {
+    const t = makeThread("Conversation 1", legacy);
+    return { version: 2, activeId: t.id, threads: [t] };
+  }
+  return { version: 2, activeId: null, threads: [] };
+}
+
+function writeStore(store: ThreadStore) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // quota — ignore
+  }
+}
+
+// Suggest a thread title from the first user message.
+function suggestTitle(messages: ChatMessage[]): string | null {
+  const first = messages.find((m) => m.role === "user");
+  if (!first) return null;
+  const t = first.content.trim().replace(/\s+/g, " ");
+  if (!t) return null;
+  return t.length > 40 ? t.slice(0, 40).trimEnd() + "…" : t;
+}
+
 export function useConversation() {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [store, setStore] = useState<ThreadStore>({
+    version: 2,
+    activeId: null,
+    threads: [],
+  });
   const [hydrated, setHydrated] = useState(false);
 
   useEffect(() => {
-    setMessages(readStorage());
+    setStore(readStore());
     setHydrated(true);
   }, []);
 
   useEffect(() => {
-    if (hydrated) writeStorage(messages);
-  }, [messages, hydrated]);
+    if (hydrated) writeStore(store);
+  }, [store, hydrated]);
 
-  const addUser = useCallback((content: string) => {
-    const trimmed = content.trim();
-    if (!trimmed) return null;
-    const msg: ChatMessage = {
-      id: newId(),
-      role: "user",
-      content: trimmed,
-      timestamp: Date.now(),
-    };
-    setMessages((prev) => [...prev, msg].slice(-MAX_MESSAGES));
-    return msg;
-  }, []);
+  const activeThread = useMemo<ChatThread | null>(
+    () => store.threads.find((t) => t.id === store.activeId) ?? null,
+    [store],
+  );
+  const messages = activeThread?.messages ?? [];
 
-  const addAssistant = useCallback((content: string) => {
-    const trimmed = content.trim();
-    if (!trimmed) return null;
-    const msg: ChatMessage = {
-      id: newId(),
-      role: "assistant",
-      content: trimmed,
-      timestamp: Date.now(),
-    };
-    setMessages((prev) => [...prev, msg].slice(-MAX_MESSAGES));
-    return msg;
-  }, []);
+  // Mutate a thread by id, bumping its updatedAt. Falls back to creating a
+  // new "Conversation 1" thread when the store is empty (typical first-use
+  // path: user dictates without explicitly creating a thread first).
+  const patchActive = useCallback(
+    (mut: (t: ChatThread) => ChatThread): string | null => {
+      let touchedId: string | null = null;
+      setStore((prev) => {
+        let threads = prev.threads;
+        let activeId = prev.activeId;
+        if (!activeId || !threads.some((t) => t.id === activeId)) {
+          const t = makeThread("Conversation 1");
+          threads = [...threads, t];
+          activeId = t.id;
+        }
+        threads = threads.map((t) => {
+          if (t.id !== activeId) return t;
+          const next = mut(t);
+          touchedId = next.id;
+          return { ...next, updatedAt: Date.now() };
+        });
+        return { ...prev, threads, activeId };
+      });
+      return touchedId;
+    },
+    [],
+  );
 
-  // Append an empty assistant message and return its id. Use with
-  // updateAssistant to render a streaming reply incrementally.
-  const addAssistantPending = useCallback(() => {
+  // Mutate a specific thread by id. Used by the streaming path to anchor
+  // assistant chunks to the thread that originated the request, so a user
+  // switching threads mid-response doesn't strand the streamed reply.
+  const patchThread = useCallback(
+    (threadId: string, mut: (t: ChatThread) => ChatThread) => {
+      setStore((prev) => ({
+        ...prev,
+        threads: prev.threads.map((t) =>
+          t.id === threadId ? { ...mut(t), updatedAt: Date.now() } : t,
+        ),
+      }));
+    },
+    [],
+  );
+
+  const addUser = useCallback(
+    (content: string): { msg: ChatMessage; threadId: string } | null => {
+      const trimmed = content.trim();
+      if (!trimmed) return null;
+      const msg: ChatMessage = {
+        id: newId(),
+        role: "user",
+        content: trimmed,
+        timestamp: Date.now(),
+      };
+      const threadId = patchActive((t) => {
+        const nextMessages = [...t.messages, msg].slice(-MAX_MESSAGES);
+        const title =
+          t.title === "New conversation" || t.title.startsWith("Conversation ")
+            ? suggestTitle(nextMessages) ?? t.title
+            : t.title;
+        return { ...t, messages: nextMessages, title };
+      });
+      if (!threadId) return null;
+      return { msg, threadId };
+    },
+    [patchActive],
+  );
+
+  const addAssistant = useCallback(
+    (content: string) => {
+      const trimmed = content.trim();
+      if (!trimmed) return null;
+      const msg: ChatMessage = {
+        id: newId(),
+        role: "assistant",
+        content: trimmed,
+        timestamp: Date.now(),
+      };
+      patchActive((t) => ({
+        ...t,
+        messages: [...t.messages, msg].slice(-MAX_MESSAGES),
+      }));
+      return msg;
+    },
+    [patchActive],
+  );
+
+  const addAssistantTo = useCallback(
+    (threadId: string, content: string) => {
+      const trimmed = content.trim();
+      if (!trimmed) return null;
+      const msg: ChatMessage = {
+        id: newId(),
+        role: "assistant",
+        content: trimmed,
+        timestamp: Date.now(),
+      };
+      patchThread(threadId, (t) => ({
+        ...t,
+        messages: [...t.messages, msg].slice(-MAX_MESSAGES),
+      }));
+      return msg;
+    },
+    [patchThread],
+  );
+
+  const addAssistantPending = useCallback((): {
+    id: string;
+    threadId: string;
+  } | null => {
     const id = newId();
     const msg: ChatMessage = {
       id,
@@ -93,29 +271,119 @@ export function useConversation() {
       content: "",
       timestamp: Date.now(),
     };
-    setMessages((prev) => [...prev, msg].slice(-MAX_MESSAGES));
-    return id;
+    const threadId = patchActive((t) => ({
+      ...t,
+      messages: [...t.messages, msg].slice(-MAX_MESSAGES),
+    }));
+    if (!threadId) return null;
+    return { id, threadId };
+  }, [patchActive]);
+
+  const updateAssistant = useCallback(
+    (id: string, content: string) => {
+      patchActive((t) => ({
+        ...t,
+        messages: t.messages.map((m) => (m.id === id ? { ...m, content } : m)),
+      }));
+    },
+    [patchActive],
+  );
+
+  // Thread-scoped variant: write to a specific thread regardless of the
+  // currently active one.
+  const updateAssistantIn = useCallback(
+    (threadId: string, id: string, content: string) => {
+      patchThread(threadId, (t) => ({
+        ...t,
+        messages: t.messages.map((m) => (m.id === id ? { ...m, content } : m)),
+      }));
+    },
+    [patchThread],
+  );
+
+  const removeMessage = useCallback(
+    (id: string) => {
+      patchActive((t) => ({
+        ...t,
+        messages: t.messages.filter((m) => m.id !== id),
+      }));
+    },
+    [patchActive],
+  );
+
+  const removeMessageIn = useCallback(
+    (threadId: string, id: string) => {
+      patchThread(threadId, (t) => ({
+        ...t,
+        messages: t.messages.filter((m) => m.id !== id),
+      }));
+    },
+    [patchThread],
+  );
+
+  // Clear the messages of the active thread without deleting the thread.
+  const clear = useCallback(() => {
+    patchActive((t) => ({ ...t, messages: [] }));
+  }, [patchActive]);
+
+  // Thread CRUD ------------------------------------------------------------
+
+  const newThread = useCallback((title?: string, webhookUrl?: string) => {
+    const t = makeThread(title?.trim() || "New conversation");
+    if (webhookUrl) t.webhookUrl = webhookUrl;
+    setStore((prev) => {
+      const threads = [...prev.threads, t].slice(-MAX_THREADS);
+      return { ...prev, threads, activeId: t.id };
+    });
+    return t.id;
   }, []);
 
-  const updateAssistant = useCallback((id: string, content: string) => {
-    setMessages((prev) =>
-      prev.map((m) => (m.id === id ? { ...m, content } : m)),
+  const selectThread = useCallback((id: string) => {
+    setStore((prev) =>
+      prev.threads.some((t) => t.id === id) ? { ...prev, activeId: id } : prev,
     );
   }, []);
 
-  const removeMessage = useCallback((id: string) => {
-    setMessages((prev) => prev.filter((m) => m.id !== id));
+  const renameThread = useCallback((id: string, title: string) => {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    setStore((prev) => ({
+      ...prev,
+      threads: prev.threads.map((t) =>
+        t.id === id ? { ...t, title: trimmed, updatedAt: Date.now() } : t,
+      ),
+    }));
   }, []);
 
-  const clear = useCallback(() => {
-    setMessages([]);
+  const deleteThread = useCallback((id: string) => {
+    setStore((prev) => {
+      const threads = prev.threads.filter((t) => t.id !== id);
+      const activeId =
+        prev.activeId === id ? threads[0]?.id ?? null : prev.activeId;
+      return { ...prev, threads, activeId };
+    });
   }, []);
 
+  const setThreadWebhook = useCallback((id: string, url: string | null) => {
+    setStore((prev) => ({
+      ...prev,
+      threads: prev.threads.map((t) =>
+        t.id === id
+          ? {
+              ...t,
+              webhookUrl: url?.trim() ? url.trim() : undefined,
+              updatedAt: Date.now(),
+            }
+          : t,
+      ),
+    }));
+  }, []);
+
+  // Exports operate on the active thread.
   const exportJson = useCallback(
     () => JSON.stringify(messages, null, 2),
     [messages],
   );
-
   const exportMarkdown = useCallback(() => {
     return messages
       .map((m) => {
@@ -124,7 +392,6 @@ export function useConversation() {
       })
       .join("\n\n---\n\n");
   }, [messages]);
-
   const exportPlain = useCallback(
     () =>
       messages
@@ -136,14 +403,30 @@ export function useConversation() {
   );
 
   return {
+    // Active-thread state
     messages,
     hydrated,
+    activeThread,
+    activeThreadId: store.activeId,
+    threads: store.threads,
+    // Message ops (active thread)
     addUser,
     addAssistant,
     addAssistantPending,
     updateAssistant,
     removeMessage,
     clear,
+    // Thread-scoped variants for in-flight requests
+    addAssistantTo,
+    updateAssistantIn,
+    removeMessageIn,
+    // Thread ops
+    newThread,
+    selectThread,
+    renameThread,
+    deleteThread,
+    setThreadWebhook,
+    // Exports
     exportJson,
     exportMarkdown,
     exportPlain,

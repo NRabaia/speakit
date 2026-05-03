@@ -7,8 +7,12 @@ import {
   Copy,
   Download,
   Loader2,
+  Menu,
+  MessageSquarePlus,
   Mic,
   MicOff,
+  Pencil,
+  Plus,
   Settings,
   Square,
   Trash2,
@@ -17,6 +21,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import {
   Popover,
@@ -30,6 +35,23 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  Sheet,
+  SheetContent,
+  SheetHeader,
+  SheetTitle,
+  SheetTrigger,
+} from "@/components/ui/sheet";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { useTheme } from "@/components/ThemeProvider";
 import { Moon, Sun } from "lucide-react";
 import { useConversation, type ChatMessage } from "@/hooks/useConversation";
@@ -257,8 +279,26 @@ export default function Chat() {
   const { theme, setTheme } = useTheme();
   const conv = useConversation();
 
-  const [webhookUrl, setWebhookUrl] = useState(stored.webhookUrl ?? "");
+  const [globalWebhookUrl, setGlobalWebhookUrl] = useState(
+    stored.webhookUrl ?? "",
+  );
   const [language, setLanguage] = useState(stored.language ?? "en-US");
+  // Per-thread webhook overrides the global one when set; falls back to the
+  // shared "Home page" webhook so existing single-thread users see no change.
+  const webhookUrl = conv.activeThread?.webhookUrl?.trim()
+    ? conv.activeThread.webhookUrl.trim()
+    : globalWebhookUrl;
+  const [threadWebhookDraft, setThreadWebhookDraft] = useState("");
+  useEffect(() => {
+    setThreadWebhookDraft(conv.activeThread?.webhookUrl ?? "");
+  }, [conv.activeThread?.id, conv.activeThread?.webhookUrl]);
+
+  // Sidebar + rename/delete dialogs
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [renameTargetId, setRenameTargetId] = useState<string | null>(null);
+  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [autoSpeak, setAutoSpeak] = useState<boolean>(() => {
     try {
       const v = localStorage.getItem(CHAT_AUTOSPEAK_KEY);
@@ -272,10 +312,11 @@ export default function Chat() {
   const [thinking, setThinking] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  // Persist webhook+lang into the shared settings store.
+  // Persist global webhook+lang into the shared settings store. The
+  // per-thread webhook is persisted by useConversation directly.
   useEffect(() => {
-    writeSettings({ webhookUrl, language });
-  }, [webhookUrl, language]);
+    writeSettings({ webhookUrl: globalWebhookUrl, language });
+  }, [globalWebhookUrl, language]);
   useEffect(() => {
     try {
       localStorage.setItem(CHAT_AUTOSPEAK_KEY, autoSpeak ? "1" : "0");
@@ -301,7 +342,11 @@ export default function Chat() {
   }, [conv.messages.length, thinking, lastContent]);
 
   const sendToWebhook = useCallback(
-    async (next: ChatMessage[], userText: string) => {
+    async (
+      next: ChatMessage[],
+      userText: string,
+      originThreadId: string,
+    ) => {
       const url = webhookUrl.trim();
       if (!url) {
         setError(
@@ -345,12 +390,17 @@ export default function Chat() {
           // the existing behaviour for any webhook returning JSON.
           const body = await res.text();
           const speakable = extractSpeakableText(body) || "(empty response)";
-          conv.addAssistant(speakable);
+          conv.addAssistantTo(originThreadId, speakable);
           if (autoSpeak && ttsSupported) speakText(speakable);
           return;
         }
 
-        const assistantId = conv.addAssistantPending();
+        const pending = conv.addAssistantPending();
+        if (!pending) return;
+        const assistantId = pending.id;
+        // Streaming chunks always land in the thread that originated this
+        // request, even if the user has switched to a different one.
+        const targetThreadId = originThreadId;
         let fullText = "";
         let speakBuf = "";
         let spinnerDropped = false;
@@ -364,7 +414,7 @@ export default function Chat() {
             spinnerDropped = true;
           }
           fullText += chunk;
-          conv.updateAssistant(assistantId, fullText);
+          conv.updateAssistantIn(targetThreadId, assistantId, fullText);
           if (autoSpeak && ttsSupported) {
             speakBuf += chunk;
             const cut = lastSentenceBreak(speakBuf);
@@ -424,7 +474,11 @@ export default function Chat() {
           enqueueSpeech(speakBuf.trim());
         }
         if (!fullText.trim()) {
-          conv.updateAssistant(assistantId, "(empty response)");
+          conv.updateAssistantIn(
+            targetThreadId,
+            assistantId,
+            "(empty response)",
+          );
         }
         if (!spinnerDropped) setThinking(false);
       } catch (e) {
@@ -463,10 +517,10 @@ export default function Chat() {
       // Stop the mic while we're thinking/speaking so the assistant's own
       // audio doesn't get transcribed back as the next user turn.
       stopMicRef.current?.();
-      const userMsg = conv.addUser(trimmed);
-      if (!userMsg) return;
-      const next = [...conv.messages, userMsg];
-      void sendToWebhook(next, trimmed);
+      const result = conv.addUser(trimmed);
+      if (!result) return;
+      const next = [...conv.messages, result.msg];
+      void sendToWebhook(next, trimmed, result.threadId);
     },
     [conv, sendToWebhook],
   );
@@ -555,20 +609,33 @@ export default function Chat() {
       {/* Header */}
       <header className="sticky top-0 z-30 border-b bg-background/80 backdrop-blur">
         <div className="max-w-3xl mx-auto flex items-center justify-between gap-3 p-4">
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
             <Link href="/">
               <Button
                 variant="ghost"
                 size="icon"
-                className="rounded-full"
+                className="rounded-full shrink-0"
                 data-testid="chat-back"
               >
                 <ArrowLeft className="w-5 h-5" />
               </Button>
             </Link>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => setSidebarOpen(true)}
+              className="rounded-full shrink-0"
+              data-testid="chat-threads-open"
+              title="Conversations"
+            >
+              <Menu className="w-5 h-5" />
+            </Button>
             <div className="min-w-0">
-              <h1 className="text-lg font-semibold tracking-tight">
-                Chat Mode
+              <h1
+                className="text-lg font-semibold tracking-tight truncate"
+                data-testid="chat-thread-title"
+              >
+                {conv.activeThread?.title ?? "Chat Mode"}
               </h1>
               <p className="text-xs text-muted-foreground font-mono truncate">
                 {statusLabel}
@@ -627,10 +694,33 @@ export default function Chat() {
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                    Webhook
+                    Webhook for this conversation
                   </label>
-                  <p className="text-xs text-muted-foreground break-all font-mono">
-                    {webhookUrl || "Not set"}
+                  <Input
+                    placeholder={
+                      globalWebhookUrl
+                        ? `Default: ${globalWebhookUrl}`
+                        : "https://your-endpoint.com/hook"
+                    }
+                    value={threadWebhookDraft}
+                    onChange={(e) => setThreadWebhookDraft(e.target.value)}
+                    onBlur={() => {
+                      const next = threadWebhookDraft.trim();
+                      const cur =
+                        conv.activeThread?.webhookUrl?.trim() ?? "";
+                      if (next === cur) return;
+                      // Auto-create a thread if the user is configuring a
+                      // webhook before any conversation exists, so the
+                      // override has somewhere to live.
+                      const id =
+                        conv.activeThread?.id ?? conv.newThread();
+                      conv.setThreadWebhook(id, next || null);
+                    }}
+                    className="font-mono text-xs h-9 rounded-xl"
+                    data-testid="chat-thread-webhook"
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    Leave blank to use the default webhook from the home page.
                   </p>
                   <Link href="/">
                     <Button
@@ -638,7 +728,7 @@ export default function Chat() {
                       size="sm"
                       className="w-full rounded-xl"
                     >
-                      Edit on home page
+                      Edit default on home page
                     </Button>
                   </Link>
                 </div>
@@ -710,17 +800,198 @@ export default function Chat() {
             variant="ghost"
             size="sm"
             onClick={() => {
+              setError(null);
+              conv.newThread();
+            }}
+            className="gap-1.5 rounded-full text-xs h-8 ml-auto"
+            data-testid="chat-new-thread"
+          >
+            <MessageSquarePlus className="w-3.5 h-3.5" /> New
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
               conv.clear();
               setError(null);
             }}
             disabled={empty}
-            className="gap-1.5 rounded-full text-xs h-8 text-muted-foreground hover:text-destructive ml-auto"
+            className="gap-1.5 rounded-full text-xs h-8 text-muted-foreground hover:text-destructive"
             data-testid="chat-clear"
           >
             <Trash2 className="w-3.5 h-3.5" /> Clear
           </Button>
         </div>
       </header>
+
+      {/* Threads sidebar */}
+      <Sheet open={sidebarOpen} onOpenChange={setSidebarOpen}>
+        <SheetTrigger asChild>
+          <span className="hidden" />
+        </SheetTrigger>
+        <SheetContent
+          side="left"
+          className="w-80 p-0 flex flex-col"
+          data-testid="chat-threads-sheet"
+        >
+          <SheetHeader className="p-4 border-b">
+            <SheetTitle className="text-base">Conversations</SheetTitle>
+          </SheetHeader>
+          <div className="p-3 border-b">
+            <Button
+              variant="default"
+              size="sm"
+              className="w-full gap-1.5 rounded-xl"
+              onClick={() => {
+                conv.newThread();
+                setSidebarOpen(false);
+                setError(null);
+              }}
+              data-testid="chat-thread-new"
+            >
+              <Plus className="w-4 h-4" /> New conversation
+            </Button>
+          </div>
+          <div className="flex-1 overflow-y-auto p-2">
+            {conv.threads.length === 0 && (
+              <p className="text-xs text-muted-foreground text-center px-3 py-6">
+                No conversations yet — start dictating or hit “New”.
+              </p>
+            )}
+            {[...conv.threads]
+              .sort((a, b) => b.updatedAt - a.updatedAt)
+              .map((t) => {
+                const active = t.id === conv.activeThreadId;
+                const lastUser = [...t.messages]
+                  .reverse()
+                  .find((m) => m.role === "user");
+                return (
+                  <div
+                    key={t.id}
+                    className={`group rounded-xl px-3 py-2 mb-1 cursor-pointer flex items-start gap-2 ${
+                      active
+                        ? "bg-primary/10 text-foreground"
+                        : "hover:bg-muted/60"
+                    }`}
+                    onClick={() => {
+                      conv.selectThread(t.id);
+                      setSidebarOpen(false);
+                    }}
+                    data-testid={`chat-thread-row-${t.id}`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-sm font-medium truncate">
+                        {t.title}
+                      </div>
+                      <div className="text-xs text-muted-foreground truncate">
+                        {lastUser?.content ?? "No messages yet"}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7 rounded-lg"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setRenameTargetId(t.id);
+                          setRenameDraft(t.title);
+                          setRenameOpen(true);
+                        }}
+                        data-testid={`chat-thread-rename-${t.id}`}
+                        title="Rename"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7 rounded-lg text-muted-foreground hover:text-destructive"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDeleteTargetId(t.id);
+                        }}
+                        data-testid={`chat-thread-delete-${t.id}`}
+                        title="Delete"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+          </div>
+        </SheetContent>
+      </Sheet>
+
+      {/* Rename dialog */}
+      <AlertDialog open={renameOpen} onOpenChange={setRenameOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Rename conversation</AlertDialogTitle>
+            <AlertDialogDescription>
+              Give this thread a name you'll recognise later.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <Input
+            value={renameDraft}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && renameDraft.trim() && renameTargetId) {
+                conv.renameThread(renameTargetId, renameDraft);
+                setRenameOpen(false);
+              }
+            }}
+            placeholder="Conversation name"
+            autoFocus
+            data-testid="chat-rename-input"
+          />
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (renameTargetId && renameDraft.trim()) {
+                  conv.renameThread(renameTargetId, renameDraft);
+                }
+              }}
+              data-testid="chat-rename-confirm"
+            >
+              Save
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Delete confirmation */}
+      <AlertDialog
+        open={deleteTargetId !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTargetId(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete this conversation?</AlertDialogTitle>
+            <AlertDialogDescription>
+              The messages in this thread will be removed from your browser.
+              This can't be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              onClick={() => {
+                if (deleteTargetId) conv.deleteThread(deleteTargetId);
+                setDeleteTargetId(null);
+              }}
+              data-testid="chat-delete-confirm"
+            >
+              Delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Messages */}
       <main
