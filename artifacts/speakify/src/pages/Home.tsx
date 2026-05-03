@@ -20,10 +20,18 @@ import {
   Play, Pause, Square, Moon, Sun, LinkIcon, AlertCircle,
   Mic, MicOff, Copy, Check, Webhook, Zap, ChevronDown,
   Languages, Trash2, Download, Send, Volume2, Keyboard,
-  Sparkles, Loader2, MessageSquare,
+  Sparkles, Loader2, MessageSquare, Clock, FileText,
 } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 
 const STT_LANGUAGES = [
   { code: "en-US", name: "English (US)" },
@@ -164,14 +172,83 @@ export default function Home() {
   const confirmedTextRef = useRef(text);
   const [interimText, setInterimText] = useState("");
 
-  // Timestamped transcript segments captured from STT — used for SRT/VTT export.
-  // Each segment is one finalized recognition chunk with start/end ms relative
-  // to the dictation session start. Empty until the user dictates.
+  // Timestamped transcript segments captured from STT — used for SRT/VTT/JSON
+  // export. Each segment is one finalized recognition chunk with start/end ms
+  // measured against *active* dictation time (pauses are excluded so cues line
+  // up with the spoken audio). Persisted in localStorage so reloads survive.
   const [transcriptSegments, setTranscriptSegments] = useState<
     Array<{ text: string; startMs: number; endMs: number }>
   >([]);
+  // sessionStartMsRef holds a `performance.now()` value; we shift it forward
+  // by the duration of every pause so `now - sessionStart` always equals the
+  // elapsed *active* dictation time.
   const sessionStartMsRef = useRef<number | null>(null);
   const lastSegmentEndMsRef = useRef<number>(0);
+  // When dictation is paused (mic stopped while segments exist) we record the
+  // pause time so the next start can shift sessionStart forward.
+  const pauseStartedAtRef = useRef<number | null>(null);
+  // Wall-clock Date the dictation session began — used in export filenames.
+  const sessionStartDateRef = useRef<Date | null>(null);
+  // Show the timestamped Segments panel underneath the textarea.
+  const [showSegments, setShowSegments] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const SEGMENTS_STORAGE_KEY = "speakit:segments:v1";
+  type StoredSegments = {
+    segments: Array<{ text: string; startMs: number; endMs: number }>;
+    sessionStartIso: string | null;
+    text?: string;
+  };
+  // Track whether the initial restore has run, so the persistence effect
+  // doesn't fire (and clobber storage) before we've had a chance to load.
+  const hydratedRef = useRef(false);
+
+  // Restore persisted segments + transcript on mount. We persist `text` too so
+  // the toolbar (Download/Segments/Clear) and the textarea contents stay in
+  // sync with the cues — otherwise reload would orphan the segments.
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(SEGMENTS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as StoredSegments;
+        if (Array.isArray(parsed.segments) && parsed.segments.length) {
+          setTranscriptSegments(parsed.segments);
+          const last = parsed.segments[parsed.segments.length - 1];
+          lastSegmentEndMsRef.current = last.endMs;
+        }
+        if (parsed.sessionStartIso) {
+          const d = new Date(parsed.sessionStartIso);
+          if (!isNaN(d.getTime())) sessionStartDateRef.current = d;
+        }
+        if (typeof parsed.text === "string" && parsed.text) {
+          confirmedTextRef.current = parsed.text;
+          setText(parsed.text);
+        }
+      }
+    } catch {}
+    hydratedRef.current = true;
+    // setText identity is stable from useSpeech; intentional one-shot mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Persist segments + transcript text whenever they change. Skip writing when
+  // there's nothing to save so handleClearText()'s removeItem stays effective
+  // and we don't recreate the key with an empty payload.
+  useEffect(() => {
+    if (!hydratedRef.current) return;
+    try {
+      if (transcriptSegments.length === 0 && !text) {
+        localStorage.removeItem(SEGMENTS_STORAGE_KEY);
+        return;
+      }
+      const payload: StoredSegments = {
+        segments: transcriptSegments,
+        sessionStartIso: sessionStartDateRef.current?.toISOString() ?? null,
+        text,
+      };
+      localStorage.setItem(SEGMENTS_STORAGE_KEY, JSON.stringify(payload));
+    } catch {}
+  }, [transcriptSegments, text]);
 
   // Persisted integration settings (initialized from localStorage)
   const [autoCopy, setAutoCopy] = useState(stored.autoCopy ?? false);
@@ -433,20 +510,32 @@ export default function Home() {
 
   // On every finalized STT chunk: auto-copy + auto-fire webhook + emit postMessage
   const handleFinalTranscript = useCallback(
-    (chunk: string) => {
+    (chunk: string, chunkStartAbsMs?: number, chunkEndAbsMs?: number) => {
       const fullText = confirmedTextRef.current;
 
-      // Record timestamped segment for subtitle export.
-      // Session start is set when dictation begins (see toggleMic effect).
-      if (sessionStartMsRef.current != null) {
-        const now = performance.now();
-        const startMs = lastSegmentEndMsRef.current;
-        const endMs = Math.max(startMs + 100, now - sessionStartMsRef.current);
+      // Record timestamped segment for subtitle export. The recognition hook
+      // gives us absolute performance.now() values bracketing the audio for
+      // this chunk; convert them to session-relative ms (clamped so monotonic)
+      // and round small gaps to preserve real silence between utterances.
+      if (
+        sessionStartMsRef.current != null &&
+        chunkStartAbsMs != null &&
+        chunkEndAbsMs != null
+      ) {
+        const sessionStart = sessionStartMsRef.current;
+        let startMs = Math.max(0, chunkStartAbsMs - sessionStart);
+        // Don't let a chunk overlap a previously emitted one (recognizer
+        // drift can occasionally produce out-of-order timestamps).
+        startMs = Math.max(startMs, lastSegmentEndMsRef.current);
+        let endMs = Math.max(startMs + 100, chunkEndAbsMs - sessionStart);
         lastSegmentEndMsRef.current = endMs;
-        setTranscriptSegments((prev) => [
-          ...prev,
-          { text: chunk.trim(), startMs, endMs },
-        ]);
+        const trimmed = chunk.trim();
+        if (trimmed) {
+          setTranscriptSegments((prev) => [
+            ...prev,
+            { text: trimmed, startMs, endMs },
+          ]);
+        }
       }
 
       if (autoCopy) {
@@ -500,9 +589,9 @@ export default function Home() {
   // results) — feed them through the same chunk handler so auto-copy /
   // webhook firing / postMessage all keep working.
   const handleAiFinal = useCallback(
-    (chunk: string) => {
+    (chunk: string, startMs: number, endMs: number) => {
       handleTranscript(chunk, true);
-      handleFinalTranscript(chunk);
+      handleFinalTranscript(chunk, startMs, endMs);
     },
     [handleTranscript, handleFinalTranscript],
   );
@@ -525,15 +614,43 @@ export default function Home() {
   const micUnsupported =
     recStatus === "unsupported" && aiRec.status === "unsupported";
 
+  // Initialize/advance the subtitle timing session synchronously, BEFORE
+  // recognition can emit results. Cases:
+  //  - Brand-new session: stamp sessionStart to now, reset cursors, set wall
+  //    clock for filenames.
+  //  - Restored from localStorage (lastSegmentEndMsRef > 0 but sessionStart
+  //    null): rewind sessionStart so `now - sessionStart === last end`, so
+  //    new segments continue the existing timeline instead of starting at 0.
+  //  - Resuming after pause: shift sessionStart forward by paused duration.
+  const beginSession = useCallback(() => {
+    if (sessionStartMsRef.current == null) {
+      const carry = lastSegmentEndMsRef.current;
+      sessionStartMsRef.current = performance.now() - carry;
+      if (sessionStartDateRef.current == null) {
+        // Subtract carry so the wall-clock "session start" still corresponds
+        // to t=0 of the segment timeline (matches export filename semantics).
+        sessionStartDateRef.current = new Date(Date.now() - carry);
+      }
+      pauseStartedAtRef.current = null;
+    } else if (pauseStartedAtRef.current != null) {
+      const pausedFor = performance.now() - pauseStartedAtRef.current;
+      sessionStartMsRef.current += pausedFor;
+      pauseStartedAtRef.current = null;
+    }
+  }, []);
+
   const toggleMic = useCallback(() => {
+    const willStart = !isListening;
+    if (willStart) beginSession();
     if (usePremiumMic) aiRec.toggle();
     else toggleMicFree();
-  }, [usePremiumMic, aiRec, toggleMicFree]);
+  }, [isListening, beginSession, usePremiumMic, aiRec, toggleMicFree]);
 
   const startMic = useCallback(() => {
+    beginSession();
     if (usePremiumMic) aiRec.start();
     else startMicFree();
-  }, [usePremiumMic, aiRec, startMicFree]);
+  }, [beginSession, usePremiumMic, aiRec, startMicFree]);
 
   // Stop the *other* engine when the user flips the dictation toggle so we
   // never have two recorders contending for the mic.
@@ -543,11 +660,16 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [usePremiumMic]);
 
-  // Start the subtitle-timing session when dictation begins; freeze on stop.
+  // Stamp the pause time when the recognizer transitions to idle so the next
+  // start() can shift sessionStart forward (start init now happens
+  // synchronously in beginSession()).
   useEffect(() => {
-    if (isListening && sessionStartMsRef.current == null) {
-      sessionStartMsRef.current = performance.now();
-      lastSegmentEndMsRef.current = 0;
+    if (
+      !isListening &&
+      sessionStartMsRef.current != null &&
+      pauseStartedAtRef.current == null
+    ) {
+      pauseStartedAtRef.current = performance.now();
     }
   }, [isListening]);
 
@@ -576,6 +698,12 @@ export default function Home() {
     setTranscriptSegments([]);
     sessionStartMsRef.current = null;
     lastSegmentEndMsRef.current = 0;
+    pauseStartedAtRef.current = null;
+    sessionStartDateRef.current = null;
+    setShowSegments(false);
+    try {
+      localStorage.removeItem(SEGMENTS_STORAGE_KEY);
+    } catch {}
   };
 
   const handleReaderLoad = useCallback(
@@ -621,32 +749,98 @@ export default function Home() {
       )
       .join("\n");
 
+  const buildSegmentsJson = () =>
+    JSON.stringify(
+      {
+        sessionStart: sessionStartDateRef.current?.toISOString() ?? null,
+        segments: transcriptSegments.map((s) => ({
+          text: s.text,
+          start: s.startMs / 1000,
+          end: s.endMs / 1000,
+        })),
+      },
+      null,
+      2,
+    );
+
   const downloadBlob = (content: string, filename: string, mime: string) => {
     const blob = new Blob([content], { type: `${mime};charset=utf-8` });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
     a.download = filename;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
-
-  const handleExportSrt = () =>
-    downloadBlob(buildSrt(), "speakit-transcript.srt", "application/x-subrip");
-  const handleExportVtt = () =>
-    downloadBlob(buildVtt(), "speakit-transcript.vtt", "text/vtt");
-
-  const handleDownloadText = () => {
-    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    a.download = `speakit-transcript-${stamp}.txt`;
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  // Filename stem derived from the dictation start time so all four exports
+  // for the same session share a consistent prefix. Falls back to "now" for
+  // users who paste/type text without ever opening the mic.
+  const exportFilename = (ext: string) => {
+    const d = sessionStartDateRef.current ?? new Date();
+    const stamp = d.toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    return `speakit-transcript-${stamp}.${ext}`;
+  };
+
+  const requireSegments = (action: () => void) => {
+    if (!transcriptSegments.length) {
+      showToast("err", "No timestamped segments yet — dictate some text first.");
+      return;
+    }
+    action();
+  };
+
+  const handleExportSrt = () =>
+    requireSegments(() =>
+      downloadBlob(buildSrt(), exportFilename("srt"), "application/x-subrip"),
+    );
+  const handleExportVtt = () =>
+    requireSegments(() =>
+      downloadBlob(buildVtt(), exportFilename("vtt"), "text/vtt"),
+    );
+  const handleExportJson = () =>
+    requireSegments(() =>
+      downloadBlob(buildSegmentsJson(), exportFilename("json"), "application/json"),
+    );
+
+  const handleDownloadText = () => {
+    downloadBlob(text, exportFilename("txt"), "text/plain");
+  };
+
+  // Click a segment row → focus the textarea and select that segment's text.
+  // Offsets follow the same separator-rule as handleTranscript: each finalized
+  // chunk is appended with a single space when the previous text doesn't end
+  // in whitespace.
+  const handleJumpToSegment = (index: number) => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    let offset = 0;
+    let segmentStart = 0;
+    let segmentEnd = 0;
+    for (let i = 0; i <= index; i++) {
+      const seg = transcriptSegments[i];
+      if (!seg) break;
+      const sep = offset > 0 ? 1 : 0;
+      offset += sep;
+      const start = offset;
+      offset += seg.text.length;
+      if (i === index) {
+        segmentStart = start;
+        segmentEnd = offset;
+      }
+    }
+    // Clamp to current text length in case the user edited the textarea.
+    const max = ta.value.length;
+    segmentStart = Math.min(segmentStart, max);
+    segmentEnd = Math.min(segmentEnd, max);
+    ta.focus();
+    ta.setSelectionRange(segmentStart, segmentEnd);
+    // Approximate scroll-into-view by line count.
+    const linesBefore = ta.value.slice(0, segmentStart).split("\n").length;
+    const lineHeight = parseFloat(getComputedStyle(ta).lineHeight) || 24;
+    ta.scrollTop = Math.max(0, (linesBefore - 2) * lineHeight);
   };
 
   const handleSendToWebhook = () => {
@@ -852,6 +1046,7 @@ export default function Home() {
 
           <div className="relative group">
             <Textarea
+              ref={textareaRef}
               placeholder={
                 isListening
                   ? "Listening... speak now"
@@ -887,25 +1082,87 @@ export default function Home() {
             </p>
           )}
 
-          {/* Transcript action toolbar */}
-          {text && (
+          {/* Transcript action toolbar — visible whenever there is text OR
+              persisted segments, so a reload that restores cues without text
+              still exposes Download/Segments/Clear. */}
+          {(text || transcriptSegments.length > 0) && (
             <div className="flex items-center gap-1.5 flex-wrap pt-1">
               <Button variant="ghost" size="sm" onClick={handleCopyTranscript} className="gap-1.5 rounded-full text-xs h-8" data-testid="button-copy-transcript">
                 {transcriptCopied ? <Check className="w-3.5 h-3.5 text-primary" /> : <Copy className="w-3.5 h-3.5" />}
                 {transcriptCopied ? "Copied" : "Copy"}
               </Button>
-              <Button variant="ghost" size="sm" onClick={handleDownloadText} className="gap-1.5 rounded-full text-xs h-8" data-testid="button-download-transcript">
-                <Download className="w-3.5 h-3.5" /> Download .txt
-              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="gap-1.5 rounded-full text-xs h-8"
+                    data-testid="button-download-menu"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Download
+                    <ChevronDown className="w-3 h-3 opacity-60" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start">
+                  <DropdownMenuLabel className="text-xs">Download as</DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onSelect={handleDownloadText} data-testid="menuitem-download-txt">
+                    <FileText className="w-3.5 h-3.5 mr-2" />
+                    .txt
+                    <span className="ml-auto text-[10px] text-muted-foreground">plain text</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={handleExportSrt}
+                    disabled={transcriptSegments.length === 0}
+                    data-testid="menuitem-download-srt"
+                  >
+                    <Clock className="w-3.5 h-3.5 mr-2" />
+                    .srt
+                    <span className="ml-auto text-[10px] text-muted-foreground">SubRip</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={handleExportVtt}
+                    disabled={transcriptSegments.length === 0}
+                    data-testid="menuitem-download-vtt"
+                  >
+                    <Clock className="w-3.5 h-3.5 mr-2" />
+                    .vtt
+                    <span className="ml-auto text-[10px] text-muted-foreground">WebVTT</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={handleExportJson}
+                    disabled={transcriptSegments.length === 0}
+                    data-testid="menuitem-download-json"
+                  >
+                    <Clock className="w-3.5 h-3.5 mr-2" />
+                    .json
+                    <span className="ml-auto text-[10px] text-muted-foreground">timestamps</span>
+                  </DropdownMenuItem>
+                  {transcriptSegments.length === 0 && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuLabel
+                        className="text-[10px] font-normal text-muted-foreground whitespace-normal max-w-[220px] leading-snug"
+                        data-testid="label-subtitle-empty"
+                      >
+                        Dictate to enable subtitle exports (.srt / .vtt / .json).
+                      </DropdownMenuLabel>
+                    </>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
               {transcriptSegments.length > 0 && (
-                <>
-                  <Button variant="ghost" size="sm" onClick={handleExportSrt} className="gap-1.5 rounded-full text-xs h-8" data-testid="button-export-srt">
-                    <Download className="w-3.5 h-3.5" /> SRT
-                  </Button>
-                  <Button variant="ghost" size="sm" onClick={handleExportVtt} className="gap-1.5 rounded-full text-xs h-8" data-testid="button-export-vtt">
-                    <Download className="w-3.5 h-3.5" /> VTT
-                  </Button>
-                </>
+                <Button
+                  variant={showSegments ? "default" : "ghost"}
+                  size="sm"
+                  onClick={() => setShowSegments((v) => !v)}
+                  className="gap-1.5 rounded-full text-xs h-8"
+                  data-testid="button-toggle-segments"
+                  aria-pressed={showSegments}
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  Segments ({transcriptSegments.length})
+                </Button>
               )}
               {webhookUrl.trim() && (
                 <Button variant="ghost" size="sm" onClick={handleSendToWebhook} className="gap-1.5 rounded-full text-xs h-8" data-testid="button-send-webhook">
@@ -915,6 +1172,39 @@ export default function Home() {
               <Button variant="ghost" size="sm" onClick={handleClearText} className="gap-1.5 rounded-full text-xs h-8 text-muted-foreground hover:text-destructive" data-testid="button-clear-text">
                 <Trash2 className="w-3.5 h-3.5" /> Clear
               </Button>
+            </div>
+          )}
+
+          {/* Segments view — timestamped rows. Click to jump to that span in
+              the textarea. Read-only for v1; edits happen in the textarea. */}
+          {showSegments && transcriptSegments.length > 0 && (
+            <div
+              className="rounded-2xl border bg-card overflow-hidden"
+              data-testid="segments-panel"
+            >
+              <div className="px-4 py-2.5 border-b text-xs font-semibold uppercase tracking-widest text-muted-foreground flex items-center gap-2">
+                <Clock className="w-3.5 h-3.5" />
+                Timestamped segments
+                <span className="ml-auto font-mono text-[10px] normal-case tracking-normal text-muted-foreground/70">
+                  click a row to jump
+                </span>
+              </div>
+              <div className="max-h-72 overflow-y-auto divide-y">
+                {transcriptSegments.map((seg, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => handleJumpToSegment(i)}
+                    className="w-full text-left px-4 py-2.5 hover:bg-muted/60 transition-colors flex gap-3 items-start"
+                    data-testid={`segment-row-${i}`}
+                  >
+                    <span className="text-[11px] font-mono text-muted-foreground shrink-0 pt-0.5 tabular-nums">
+                      {formatTimestamp(seg.startMs, ".").slice(0, 8)}
+                    </span>
+                    <span className="text-sm leading-snug flex-1">{seg.text}</span>
+                  </button>
+                ))}
+              </div>
             </div>
           )}
         </div>
@@ -1279,6 +1569,28 @@ export default function Home() {
                   <CodeBlock>{`${origin}/?autorecord=true`}</CodeBlock>
                   <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Voice assistant link (start mic + webhook + speak reply)</div>
                   <CodeBlock>{sttShareUrl}</CodeBlock>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Subtitle &amp; transcript export</div>
+                  <p className="text-sm text-muted-foreground">
+                    Every dictated chunk is captured with start/end timestamps relative to the dictation start. Click <strong>Download</strong> above the textarea to export as <code className="bg-muted px-1 rounded">.txt</code>, <code className="bg-muted px-1 rounded">.srt</code> (SubRip — drop into Premiere, DaVinci, YouTube), <code className="bg-muted px-1 rounded">.vtt</code> (WebVTT — &lt;track&gt; in HTML5 video), or <code className="bg-muted px-1 rounded">.json</code> (machine-readable, seconds). Pauses don't count toward the timeline; clearing resets it.
+                  </p>
+                  <CodeBlock>{`# .srt
+1
+00:00:00,000 --> 00:00:02,500
+Hello world.
+
+# .vtt
+WEBVTT
+
+00:00:00.000 --> 00:00:02.500
+Hello world.
+
+# .json
+{
+  "sessionStart": "2024-01-01T12:00:00.000Z",
+  "segments": [
+    { "text": "Hello world.", "start": 0, "end": 2.5 }
+  ]
+}`}</CodeBlock>
                   <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Webhook payload (JSON POST)</div>
                   <CodeBlock>{`{\n  "text": "full transcript so far",\n  "chunk": "last recognized sentence",\n  "timestamp": "2024-01-01T12:00:00.000Z"\n}`}</CodeBlock>
                   <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Speakable response shapes (auto-detected)</div>

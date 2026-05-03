@@ -4,7 +4,12 @@ type RecognitionStatus = "idle" | "listening" | "unsupported";
 
 interface UseRecognitionOptions {
   onTranscript: (text: string, isFinal: boolean) => void;
-  onFinalTranscript?: (text: string) => void;
+  // startMs/endMs are absolute performance.now() values bracketing the
+  // current recognition chunk — startMs is captured on the first interim
+  // result of the chunk (or the start of the session for the first one)
+  // so subtitle cues line up with when the user actually started speaking,
+  // not when the recognizer happened to finalize.
+  onFinalTranscript?: (text: string, startMs: number, endMs: number) => void;
   language?: string;
 }
 
@@ -52,6 +57,10 @@ export function useRecognition({ onTranscript, onFinalTranscript, language = "en
   const interimRef = useRef("");
   const wantListeningRef = useRef(false);
   const restartTimerRef = useRef<number | null>(null);
+  // Absolute performance.now() captured on the first observation (interim or
+  // final) of the current recognition chunk. Reset to null after each
+  // finalization so the next chunk gets a fresh start time.
+  const chunkStartMsRef = useRef<number | null>(null);
 
   const onTranscriptRef = useRef(onTranscript);
   const onFinalRef = useRef(onFinalTranscript);
@@ -88,10 +97,20 @@ export function useRecognition({ onTranscript, onFinalTranscript, language = "en
           interim += transcript;
         }
       }
+      // Stamp the chunk's start time on the first observation we get for it
+      // (interim or final). For utterances that finalize without ever
+      // producing an interim, this still gives us a reasonable upper bound
+      // on when the user started speaking.
+      if (chunkStartMsRef.current == null && (interim || final)) {
+        chunkStartMsRef.current = performance.now();
+      }
       if (final) {
+        const startMs = chunkStartMsRef.current ?? performance.now();
+        const endMs = performance.now();
+        chunkStartMsRef.current = null;
         interimRef.current = "";
         onTranscriptRef.current(final, true);
-        onFinalRef.current?.(final);
+        onFinalRef.current?.(final, startMs, endMs);
       } else {
         interimRef.current = interim;
         onTranscriptRef.current(interim, false);
@@ -167,6 +186,7 @@ export function useRecognition({ onTranscript, onFinalTranscript, language = "en
     }
     recognitionRef.current = null;
     interimRef.current = "";
+    chunkStartMsRef.current = null;
     setStatus("idle");
   }, []);
 

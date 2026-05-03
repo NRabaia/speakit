@@ -3,7 +3,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 type RecognitionStatus = "idle" | "listening" | "unsupported";
 
 interface UseAiRecognitionOptions {
-  onFinalTranscript: (text: string) => void;
+  // startMs/endMs are absolute performance.now() values bracketing the audio
+  // that produced this transcript chunk. Used by callers to build accurate
+  // subtitle cues that line up with the spoken audio.
+  onFinalTranscript: (text: string, startMs: number, endMs: number) => void;
   language?: string;
   chunkMs?: number;
   onError?: (msg: string) => void;
@@ -63,7 +66,12 @@ export function useAiRecognition({
   // recording order, even if Whisper responses come back out of order.
   const nextChunkIdRef = useRef(0);
   const nextEmitIdRef = useRef(0);
-  const pendingResultsRef = useRef<Map<number, string>>(new Map());
+  const pendingResultsRef = useRef<
+    Map<number, { text: string; startMs: number; endMs: number }>
+  >(new Map());
+  // performance.now() captured when each chunk's recorder spawned, indexed
+  // by chunk id, so emitted transcripts carry the correct audio bracket.
+  const chunkStartsRef = useRef<Map<number, number>>(new Map());
 
   useEffect(() => {
     onFinalRef.current = onFinalTranscript;
@@ -80,10 +88,12 @@ export function useAiRecognition({
   const drainEmitQueue = useCallback(() => {
     const pending = pendingResultsRef.current;
     while (pending.has(nextEmitIdRef.current)) {
-      const text = pending.get(nextEmitIdRef.current)!;
+      const entry = pending.get(nextEmitIdRef.current)!;
       pending.delete(nextEmitIdRef.current);
       nextEmitIdRef.current += 1;
-      if (text) onFinalRef.current(text);
+      if (entry.text) {
+        onFinalRef.current(entry.text, entry.startMs, entry.endMs);
+      }
     }
   }, []);
 
@@ -92,11 +102,13 @@ export function useAiRecognition({
   // released in order so an out-of-order Whisper response can't corrupt the
   // transcript.
   const uploadChunk = useCallback(
-    async (blob: Blob) => {
-      const id = nextChunkIdRef.current++;
+    async (blob: Blob, id: number) => {
+      const startMs = chunkStartsRef.current.get(id) ?? performance.now();
+      const endMs = performance.now();
+      chunkStartsRef.current.delete(id);
       // Filter silence/clicks AFTER taking an id so the queue stays contiguous.
       if (blob.size < 800) {
-        pendingResultsRef.current.set(id, "");
+        pendingResultsRef.current.set(id, { text: "", startMs, endMs });
         drainEmitQueue();
         return;
       }
@@ -125,19 +137,19 @@ export function useAiRecognition({
           }
           onErrorRef.current?.(msg);
           // Skip this slot so subsequent chunks can still emit.
-          pendingResultsRef.current.set(id, "");
+          pendingResultsRef.current.set(id, { text: "", startMs, endMs });
           drainEmitQueue();
           return;
         }
         const data = (await res.json()) as { text?: string };
         const text = (data.text || "").trim();
-        pendingResultsRef.current.set(id, text);
+        pendingResultsRef.current.set(id, { text, startMs, endMs });
         drainEmitQueue();
       } catch (err: unknown) {
         const msg =
           err instanceof Error ? err.message : "Dictation upload failed";
         onErrorRef.current?.(msg);
-        pendingResultsRef.current.set(id, "");
+        pendingResultsRef.current.set(id, { text: "", startMs, endMs });
         drainEmitQueue();
       }
     },
@@ -166,6 +178,7 @@ export function useAiRecognition({
     nextChunkIdRef.current = 0;
     nextEmitIdRef.current = 0;
     pendingResultsRef.current.clear();
+    chunkStartsRef.current.clear();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
@@ -181,16 +194,31 @@ export function useAiRecognition({
           : new MediaRecorder(streamRef.current);
         recorderRef.current = rec;
         chunksRef.current = [];
+        // Reserve this chunk's id + start time NOW so order tracking lines
+        // up with the recording timeline (uploadChunk runs much later).
+        const chunkId = nextChunkIdRef.current++;
+        chunkStartsRef.current.set(chunkId, performance.now());
         rec.ondataavailable = (e) => {
           if (e.data && e.data.size > 0) chunksRef.current.push(e.data);
         };
         rec.onstop = () => {
           const parts = chunksRef.current;
           chunksRef.current = [];
-          if (parts.length === 0) return;
+          if (parts.length === 0) {
+            // Empty chunk — still emit a placeholder so the queue advances.
+            const startMs = chunkStartsRef.current.get(chunkId) ?? performance.now();
+            chunkStartsRef.current.delete(chunkId);
+            pendingResultsRef.current.set(chunkId, {
+              text: "",
+              startMs,
+              endMs: performance.now(),
+            });
+            drainEmitQueue();
+            return;
+          }
           const type = parts[0].type || mime || "audio/webm";
           const blob = new Blob(parts, { type });
-          uploadChunk(blob);
+          uploadChunk(blob, chunkId);
         };
         rec.onerror = () => {
           onErrorRef.current?.("Recorder error — stopping dictation");
